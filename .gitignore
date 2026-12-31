@@ -12,3 +12,6 @@ certs/
 *.swp
 
 # Distributable .prg artifacts live in dist/ and ARE tracked.
+
+# Settings files hold a VIN
+*.SET

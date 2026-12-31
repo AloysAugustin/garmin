@@ -5,9 +5,8 @@ using Toybox.Lang;
 
 // Low-level BLE transport for talking to a Tesla vehicle.
 //
-// The watch is the BLE central. It scans for the vehicle's advertisement (local
-// name derived from the VIN), connects, enables notifications on the "from
-// vehicle" characteristic, then exchanges length-prefixed protocol messages on
+// The watch is the BLE central. It scans for the vehicle's advertisement (see
+// TeslaAdv), connects, enables indications on the "from vehicle" characteristic, then exchanges length-prefixed protocol messages on
 // the "to/from vehicle" characteristics.
 //
 // Connect IQ processes one GATT operation at a time, so writes are queued and
@@ -29,7 +28,16 @@ class TeslaBleManager extends Ble.BleDelegate {
     // this, and a partial message older than RX_TIMEOUT_MS is discarded so a
     // lost chunk cannot desynchronize the length-prefix framing.
     const MAX_MESSAGE_SIZE = 1024;
-    const RX_TIMEOUT_MS = 1000;
+    // The reference client uses 1 s, but Garmin watches can deliver the 20-byte
+    // chunks of a reply about 1 s apart.
+    const RX_TIMEOUT_MS = 3000;
+    // After the first Tesla beacon, listen this long for stronger ones.
+    const GATHER_MS = 1500;
+    const MAX_CARS = 4;
+    // Includes answering the watch's "unknown BLE" prompt.
+    const CONNECT_TIMEOUT_MS = 30000;
+    // Ble.CONNECTION_STATE_REJECTED, which older API levels don't define.
+    const CONNECTION_REJECTED = 2;
 
     hidden var mListener;          // object receiving high-level callbacks
     hidden var mTargetName;        // expected advertisement local name
@@ -39,7 +47,14 @@ class TeslaBleManager extends Ble.BleDelegate {
 
     hidden var mDevice;
     hidden var mWriteChar;
-    hidden var mScanTimer;
+    hidden var mConnected;         // mDevice reached CONNECTED
+    hidden var mScanTimer;         // scan timeout, then connect timeout
+    hidden var mGatherTimer;
+
+    hidden var mCars;              // [[ScanResult, rssi], ...] beacons, strongest first
+    hidden var mTried;             // index in mCars of the one in use
+    hidden var mByName;            // the car was identified by its name
+    hidden var mHeard;             // advertisements seen in this scan
 
     hidden var mWriteQueue;        // array of ByteArray chunks pending write
     hidden var mWriting;
@@ -56,6 +71,11 @@ class TeslaBleManager extends Ble.BleDelegate {
         mInputBuffer = []b;
         mScanning = false;
         mRegistered = false;
+        mConnected = false;
+        mCars = [];
+        mTried = 0;
+        mByName = false;
+        mHeard = 0;
         mServiceUuid = Ble.stringToUuid(SERVICE_UUID);
         mToUuid = Ble.stringToUuid(TO_VEHICLE_UUID);
         mFromUuid = Ble.stringToUuid(FROM_VEHICLE_UUID);
@@ -91,6 +111,12 @@ class TeslaBleManager extends Ble.BleDelegate {
     // Begin connecting to the vehicle whose advertisement local name is `name`.
     function connect(name) {
         mTargetName = name;
+        mCars = [];
+        mTried = 0;
+        mByName = false;
+        mHeard = 0;
+        dropDevice();
+        dropLeftovers();
         mInputBuffer = []b;
         mLastRxMs = null;
         mWriteQueue = [];
@@ -108,7 +134,9 @@ class TeslaBleManager extends Ble.BleDelegate {
     function onScanTimeout() {
         if (mScanning) {
             stopScan();
-            mListener.onBleError("Vehicle not found. Is it nearby and awake?");
+            mListener.onBleError(mHeard == 0
+                ? "No Bluetooth signals heard. Restart the watch."
+                : "No Tesla found (" + mHeard + " signals heard). Get closer.");
         }
     }
 
@@ -117,6 +145,14 @@ class TeslaBleManager extends Ble.BleDelegate {
             mScanning = false;
             Ble.setScanState(Ble.SCAN_STATE_OFF);
         }
+        stopScanTimer();
+        if (mGatherTimer != null) {
+            mGatherTimer.stop();
+            mGatherTimer = null;
+        }
+    }
+
+    hidden function stopScanTimer() {
         if (mScanTimer != null) {
             mScanTimer.stop();
             mScanTimer = null;
@@ -125,11 +161,7 @@ class TeslaBleManager extends Ble.BleDelegate {
 
     function disconnect() {
         stopScan();
-        if (mDevice != null) {
-            Ble.unpairDevice(mDevice);
-            mDevice = null;
-        }
-        mWriteChar = null;
+        dropDevice();
     }
 
     // Send a complete protocol message: prepend the 2-byte big-endian length,
@@ -186,47 +218,142 @@ class TeslaBleManager extends Ble.BleDelegate {
     }
 
     function onScanResults(scanResults) {
+        if (!mScanning) {
+            return;
+        }
         for (var r = scanResults.next(); r != null; r = scanResults.next()) {
-            if (matches(r)) {
-                stopScan();
-                try {
-                    mDevice = Ble.pairDevice(r);
-                } catch (e) {
-                    mListener.onBleError("Connect failed");
-                }
-                return;
+            mHeard++;
+            var apple = null;
+            try {
+                apple = r.getManufacturerSpecificData(TeslaAdv.APPLE_COMPANY_ID);
+            } catch (e) {
+                apple = null;
             }
+            var kind = TeslaAdv.classify(r.getDeviceName(), r.getRawData(), apple, mTargetName);
+            if (kind == TeslaAdv.KIND_OURS) {
+                stopScan();
+                mByName = true;
+                pairWith(r);
+                return;
+            } else if (kind == TeslaAdv.KIND_BEACON) {
+                remember(r);
+            }
+        }
+        if (mCars.size() > 0 && mGatherTimer == null) {
+            mGatherTimer = new Timer.Timer();
+            mGatherTimer.start(method(:onGathered), GATHER_MS, false);
         }
     }
 
-    hidden function matches(scanResult) {
-        var name = scanResult.getDeviceName();
-        if (name != null) {
-            // Another Tesla nearby advertises the same service UUID, so a
-            // named advertisement must match our VIN-derived name exactly.
-            return name.equals(mTargetName);
-        }
-        // Fall back to matching the Tesla service UUID only if the name wasn't
-        // in the advertisement packet.
-        var uuids = scanResult.getServiceUuids();
-        if (uuids != null) {
-            for (var u = uuids.next(); u != null; u = uuids.next()) {
-                if (u.equals(mServiceUuid)) {
-                    return true;
+    // One entry per car, strongest signal first.
+    hidden function remember(result) {
+        var rssi = result.getRssi();
+        var cars = [];
+        var placed = false;
+        for (var i = 0; i < mCars.size(); i++) {
+            var car = mCars[i];
+            if (car[0].isSameDevice(result)) {
+                if (car[1] >= rssi) {
+                    return; // already listed with a better reading
                 }
+                continue;   // drop the weaker reading
             }
+            if (!placed && rssi > car[1]) {
+                cars.add([result, rssi]);
+                placed = true;
+            }
+            cars.add(car);
         }
-        return false;
+        if (!placed) {
+            cars.add([result, rssi]);
+        }
+        mCars = cars.size() > MAX_CARS ? cars.slice(0, MAX_CARS) : cars;
+    }
+
+    // Beacons were collected for GATHER_MS without seeing our car's name.
+    function onGathered() {
+        if (mScanning && mCars.size() > 0) {
+            stopScan();
+            mTried = 0;
+            pairWith(mCars[0][0]);
+        }
+    }
+
+    hidden function pairWith(result) {
+        mConnected = false;
+        try {
+            mDevice = Ble.pairDevice(result);
+        } catch (e) {
+            mDevice = null;
+        }
+        if (mDevice == null) {
+            mListener.onBleError("Connect failed");
+            return;
+        }
+        mScanTimer = new Timer.Timer();
+        mScanTimer.start(method(:onConnectTimeout), CONNECT_TIMEOUT_MS, false);
+        mListener.onBleFound();
+    }
+
+    function onConnectTimeout() {
+        mScanTimer = null;
+        mListener.onBleError("Car found but no connection. Choose Continue if the watch asks.");
+    }
+
+    // The car we reached is not ours. If it was picked by its beacon alone and
+    // there are others, hang up and try the next strongest.
+    function tryAnother() {
+        if (mByName || mTried + 1 >= mCars.size()) {
+            return false;
+        }
+        mTried++;
+        dropDevice();
+        mInputBuffer = []b;
+        mLastRxMs = null;
+        mWriteQueue = [];
+        mWriting = false;
+        pairWith(mCars[mTried][0]);
+        return true;
+    }
+
+    // A device left paired by an earlier attempt keeps a connection slot and
+    // is no longer reported by scans.
+    hidden function dropLeftovers() {
+        var it = Ble.getPairedDevices();
+        for (var d = it.next(); d != null; d = it.next()) {
+            Ble.unpairDevice(d);
+        }
+    }
+
+    hidden function dropDevice() {
+        mWriteChar = null;
+        mConnected = false;
+        if (mDevice != null) {
+            var device = mDevice;
+            mDevice = null;
+            Ble.unpairDevice(device);
+        }
     }
 
     function onConnectedStateChanged(device, state) {
+        // Late events about a device we already dropped are not about the
+        // current attempt.
+        if (mDevice == null) {
+            return;
+        }
         if (state == Ble.CONNECTION_STATE_CONNECTED) {
+            stopScanTimer();
             mDevice = device;
+            mConnected = true;
             enableNotifications();
-        } else {
+        } else if (state == CONNECTION_REJECTED) {
+            mListener.onBleError("Not allowed. Choose Continue when the watch asks.");
+        } else if (mConnected) {
             mWriteChar = null;
+            mConnected = false;
             mListener.onBleDisconnected();
         }
+        // "Not connected" before we ever connected: the connect timer decides.
     }
 
     hidden function enableNotifications() {
@@ -246,8 +373,9 @@ class TeslaBleManager extends Ble.BleDelegate {
             mListener.onBleError("CCCD not found");
             return;
         }
-        // [0x01, 0x00] = enable notifications.
-        cccd.requestWrite([0x01, 0x00]b, {});
+        // [0x02, 0x00] = enable indications, which is what Tesla's client
+        // subscribes to on this characteristic (0x01 would be notifications).
+        cccd.requestWrite([0x02, 0x00]b, {});
     }
 
     function onDescriptorWrite(descriptor, status) {

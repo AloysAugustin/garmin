@@ -56,7 +56,9 @@ class TeslaController {
     const GENERIC_UNAUTHORIZED = 6;
     const GENERIC_NOT_ALLOWED_OVER_TRANSPORT = 7;
 
-    const REPLY_TIMEOUT_MS = 12000;
+    // Replies can arrive at about 20 bytes per second, so a handshake answer
+    // alone may take 10 s or more.
+    const REPLY_TIMEOUT_MS = 40000;
     // After VCSEC says it is waiting for the NFC card tap, give the user time
     // to tap the card and confirm on the touchscreen.
     const PAIR_TAP_TIMEOUT_MS = 60000;
@@ -185,12 +187,12 @@ class TeslaController {
     function onBleReady() {
         // Notifications enabled; begin the protocol exchange.
         if (isPairing()) {
-            report("Sending pairing request...");
+            report("Tap your key card on the console, then confirm on screen.");
             var role = (mIntent == INTENT_PAIR_OWNER)
                 ? TeslaProto.ROLE_OWNER : TeslaProto.ROLE_DRIVER;
             mBle.send(mKey.buildAddKey(role));
             mState = STATE_WAIT_PAIR;
-            armReplyTimer();
+            armReplyTimerFor(PAIR_TAP_TIMEOUT_MS);
         } else {
             report("Authenticating...");
             mBle.send(mKey.buildHandshake(mDomain));
@@ -287,6 +289,16 @@ class TeslaController {
             return; // not the handshake reply; keep waiting
         }
         var status = mKey.applySessionInfo(mDomain, routable);
+        if (status != TeslaKey.SESSION_OK) {
+            // Possibly another Tesla: only its beacon was visible.
+            clearReplyTimer();
+            mState = STATE_CONNECTING;
+            if (mBle.tryAnother()) {
+                mAttempts = 0;
+                mKey.resetSessions();
+                return;
+            }
+        }
         if (status == TeslaKey.SESSION_NOT_PAIRED) {
             result(false, "Watch not paired with this car. Pair it first.");
             return;
@@ -477,7 +489,9 @@ class TeslaController {
         return "Pairing failed (code " + info + ")";
     }
 
-    function onBleConnected() {
+    // A Tesla was picked and is being connected.
+    function onBleFound() {
+        report("Connecting...");
     }
 
     function onBleDisconnected() {

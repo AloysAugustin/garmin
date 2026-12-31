@@ -40,6 +40,7 @@ REQUIRED_FUNCTIONS = [
     ("BluetoothLowEnergy", "setScanState"),
     ("BluetoothLowEnergy", "pairDevice"),
     ("BluetoothLowEnergy", "unpairDevice"),
+    ("BluetoothLowEnergy", "getPairedDevices"),
     ("Cryptography", "createPublicKey"),
     ("Cryptography", "randomBytes"),
 ]

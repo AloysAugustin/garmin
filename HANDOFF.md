@@ -3,6 +3,36 @@
 Read `AGENTS.md` first: build mechanics, Monkey C / Connect IQ gotchas, and
 the Docker simulator recipe. This file covers what's next.
 
+## UNTESTED branch `tmp/ble-discovery-fix` (2026-12-31)
+
+First try on a real Instinct 2 and a real car. The `dist/` build installs, runs,
+reads the VIN from a `.SET` file (`tools/make-set.py`) and generates its key,
+but pairing failed with "Vehicle not found". This branch changes, from
+reading code and other people's findings, **not compiled and not tested**:
+
+- **Discovery:** Teslas send their name in the scan response, which Garmin
+  watches reportedly never read (CIQQA-789, CIQQA-4731). `TeslaAdv.mc` now also
+  recognises Tesla's iBeacon; the strongest is tried first, then the next one
+  if the handshake shows it is another car.
+- **Subscription:** the CCCD write is now 0x0002 (indications), as in Tesla's
+  Go client, instead of 0x0001 (notifications).
+- **Timing:** longer chunk gap, reply and connect timeouts. Replies were seen
+  arriving about 1 s per 20-byte chunk on a Forerunner 970.
+- Leftover paired devices are dropped before a scan, and a rejected
+  "Unknown BLE will use an open connection" prompt has its own message.
+
+Beacon layout, timings and the last point come from the notes and code of
+https://github.com/jiachengzhang1/garmin (tested on a Model 3).
+
+To do: build, run the unit tests (new: `AdvTests.mc`), rebuild `dist/`, merge
+to `main`, sideload, retry pairing. Needs `CIQ_TOKEN` for the device files.
+Also fix the README and the watch's *Vehicle* screen, which say to set the VIN
+in Garmin Connect: sideloaded apps have no settings page there.
+
+Tesla's spec was rechecked on 2026-12-31: it adds detached AES-GCM, for
+infotainment only, and says BLE clients should use AES-GCM. HMAC (our default)
+is still documented.
+
 ## Where things stand
 
 - App in `source/` builds for 118 watches with SDK **9.3.0** and Garmin's

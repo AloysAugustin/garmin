@@ -180,7 +180,13 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
   `com.garmin.monkeybrains.Monkeybrains`. Device files must be at
   `$HOME/.Garmin/ConnectIQ/Devices/<device>` (the path is effectively hard-coded;
   running as root with devices under `/root/.Garmin/...` works).
-- The **GUI simulator cannot run on the host** (it links the EOL
+- **SDK 9.3.1 changed the simulator's needs** (2026-12-31): WebKit 4.1 and glibc
+  2.38, so Ubuntu 24.04, not the 22.04 image below. `tools/ciqsim.Dockerfile`
+  has the SDK, Xvfb and xdotool; the compiler and simulator start in it, also on
+  an Apple Silicon Mac (emulated). No app or test has been run in it yet.
+  `docker build --platform linux/amd64 -t ciqsim - < tools/ciqsim.Dockerfile`,
+  then mount the repo on `/proj` and device files on `/root/.Garmin/ConnectIQ`.
+- With SDK 9.3.0: the **GUI simulator cannot run on the host** (it links the EOL
   `webkit2gtk-4.0`; the host is Ubuntu 24.04). **It runs in Docker** (verified
   2026-10-26): `yulrizka/connectiq:latest` is Ubuntu 22.04 with the WebKit 4.0
   libs; add Xvfb and mount the SDK, `~/.Garmin` and the repo:
