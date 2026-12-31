@@ -112,6 +112,7 @@ class TeslaController {
             return;
         }
         mIntent = intent;
+        TeslaLog.begin(intentName() + (mKey.encrypts() ? " (GCM)" : ""));
         mDomain = TeslaProto.DOMAIN_VEHICLE_SECURITY;
         mAttempts = 0;
         mPairWaiting = false;
@@ -215,6 +216,7 @@ class TeslaController {
             var routable = TeslaProto.parseRoutable(message);
             if (!mKey.isForUs(routable)
                     || (routable.hasKey(:fromDomain) && routable[:fromDomain] != mDomain)) {
+                TeslaLog.add("rx not for us");
                 return;
             }
             if (mState == STATE_WAIT_SESSION) {
@@ -223,6 +225,7 @@ class TeslaController {
                 // Encrypted replies must verify against our last command;
                 // anything else is dropped (a forged "OK" must not show).
                 if (!mKey.openReply(mDomain, routable)) {
+                    TeslaLog.add("reply failed verification");
                     mRejectedReply = true;
                     return;
                 }
@@ -282,6 +285,7 @@ class TeslaController {
 
     hidden function handleSessionResponse(routable) {
         if (routable.hasKey(:fault) && routable[:fault] != 0) {
+            TeslaLog.add("handshake fault " + routable[:fault]);
             failOrRetryHandshake(routable[:fault]);
             return;
         }
@@ -289,6 +293,14 @@ class TeslaController {
             return; // not the handshake reply; keep waiting
         }
         var status = mKey.applySessionInfo(mDomain, routable);
+        TeslaLog.add("session " + (status == TeslaKey.SESSION_OK ? "ok"
+            : (status == TeslaKey.SESSION_NOT_PAIRED ? "key not on car" : "invalid")));
+        if (status == TeslaKey.SESSION_OK) {
+            var shift = mKey.backdateClock(mDomain, mBle.lastMessageStartedAt());
+            if (shift > 0) {
+                TeslaLog.add("car clock from first chunk, -" + shift + "ms");
+            }
+        }
         if (status != TeslaKey.SESSION_OK) {
             // Possibly another Tesla: only its beacon was visible.
             clearReplyTimer();
@@ -348,6 +360,9 @@ class TeslaController {
         }
 
         var fault = routable.hasKey(:fault) ? routable[:fault] : 0;
+        if (fault != 0) {
+            TeslaLog.add("command fault " + fault);
+        }
         if (fault != 0) {
             if (fault == FAULT_RESPONSE_MTU_EXCEEDED) {
                 result(true, intentName() + " sent");
@@ -430,6 +445,7 @@ class TeslaController {
     }
 
     hidden function scheduleRetry() {
+        TeslaLog.add("retry in " + RETRY_DELAY_MS + "ms");
         clearReplyTimer();
         clearRetryTimer();
         mRetryTimer = new Timer.Timer();
@@ -559,6 +575,8 @@ class TeslaController {
     }
 
     hidden function result(ok, msg) {
+        TeslaLog.add((ok ? "done: " : "failed: ") + msg);
+        TeslaLog.save();
         clearReplyTimer();
         clearRetryTimer();
         mBle.disconnect();

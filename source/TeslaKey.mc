@@ -155,12 +155,36 @@ class TeslaKey {
     }
 
     // True if a vehicle reply is addressed to this connection. Replies carry
-    // our routing address in to_destination; anything else is not for us.
+    // our routing address in to_destination. Anything else (a broadcast, a
+    // message to a domain, another client's reply) is not for us: Tesla's
+    // client drops those too (internal/dispatcher), and taking one for our
+    // reply could show a false "OK".
     function isForUs(routable) {
         if (!routable.hasKey(:toAddress)) {
-            return true;
+            return false;
         }
         return TeslaCrypto.constantTimeEquals(routable[:toAddress], mRoutingAddr);
+    }
+
+    // The car read its clock when it started sending the session info, but on
+    // a watch the last 20-byte chunk can arrive ~1 s per chunk later. Date the
+    // clock from the first chunk (`startedMs`, System.getTimer() time), or
+    // every command expires that much early. Capped at 10 s because the BLE
+    // framing is not authenticated.
+    function backdateClock(domain, startedMs) {
+        if (!hasSession(domain) || startedMs == null) {
+            return 0;
+        }
+        var sess = mSessions[domain];
+        var shift = sess[:timerMs] - startedMs;
+        if (shift <= 0) {
+            return 0;
+        }
+        if (shift > 10000) {
+            shift = 10000;
+        }
+        sess[:timerMs] = sess[:timerMs] - shift;
+        return shift;
     }
 
     // --- Handshake ----------------------------------------------------------

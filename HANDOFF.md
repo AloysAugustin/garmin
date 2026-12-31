@@ -13,6 +13,23 @@ for byte and now also takes `encrypt=`, `allowDrive=`, `drivePin=`. README
 and the *Vehicle* screen now explain `.SET` files for sideloaded apps.
 `dist/` rebuilt and merged to `main`. **Next: sideload and retry pairing.**
 
+Second pass the same day, comparing with the tested code of
+jiachengzhang1/garmin and Tesla's Go client (34 tests pass on instinct2,
+fenix7, venu3):
+- Replies without our routing address were accepted as ours (a broadcast
+  could have shown a false "OK"); now dropped, as Tesla's dispatcher does.
+- The scan could start before the BLE profile was registered; it now waits
+  for it (3 s, then scans anyway: the simulator never answers).
+- The car's clock is dated from the first chunk of the session info (replies
+  arrive ~1 s per 20-byte chunk on a watch), capped at 10 s.
+- New **Debug log** menu item: last ~80 steps (scan, rssi, connection state,
+  tx/rx sizes and protobuf fields, faults, result), kept across restarts.
+  No keys or VIN. Ask the owner for a photo of it after a failed try.
+- Still differs from the tested code: we default to HMAC (they use AES-GCM,
+  as Tesla's client does over BLE): if HMAC commands fail on the car, retry
+  with `encrypt=true` in the `.SET`. Pairing picks the strongest beacon with
+  no signal threshold (they require better than -60 dBm).
+
 Original notes (from the session that wrote it):
 
 First try on a real Instinct 2 and a real car. The `dist/` build installs, runs,

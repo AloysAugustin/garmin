@@ -50,6 +50,9 @@ class MainMenuDelegate extends WatchUi.Menu2InputDelegate {
             runCommand(TeslaController.INTENT_PAIR_OWNER, "Pair (Owner)");
         } else if (id == :mykey) {
             WatchUi.pushView(new InfoView(InfoView.MODE_KEY, mKey), new InfoDelegate(), WatchUi.SLIDE_LEFT);
+        } else if (id == :log) {
+            var logView = new LogView();
+            WatchUi.pushView(logView, new LogDelegate(logView), WatchUi.SLIDE_LEFT);
         } else if (id == :vin) {
             WatchUi.pushView(new InfoView(InfoView.MODE_VIN, mKey), new InfoDelegate(), WatchUi.SLIDE_LEFT);
         }

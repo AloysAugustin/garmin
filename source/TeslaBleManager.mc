@@ -38,6 +38,8 @@ class TeslaBleManager extends Ble.BleDelegate {
     const CONNECT_TIMEOUT_MS = 30000;
     // Ble.CONNECTION_STATE_REJECTED, which older API levels don't define.
     const CONNECTION_REJECTED = 2;
+    // How long connect() waits for the profile registration before scanning.
+    const REGISTER_WAIT_MS = 3000;
 
     hidden var mListener;          // object receiving high-level callbacks
     hidden var mTargetName;        // expected advertisement local name
@@ -56,6 +58,11 @@ class TeslaBleManager extends Ble.BleDelegate {
     hidden var mByName;            // the car was identified by its name
     hidden var mHeard;             // advertisements seen in this scan
 
+    hidden var mScanPending;       // connect() waits for the profile registration
+    hidden var mRegisterTimer;     // gives up waiting for it, see onRegisterWait
+    hidden var mMsgStartMs;        // when the first chunk of the buffered message came
+    hidden var mLastMsgStartMs;    // same, for the message last handed to the listener
+
     hidden var mWriteQueue;        // array of ByteArray chunks pending write
     hidden var mWriting;
     hidden var mInputBuffer;       // ByteArray accumulating notification data
@@ -71,6 +78,7 @@ class TeslaBleManager extends Ble.BleDelegate {
         mInputBuffer = []b;
         mScanning = false;
         mRegistered = false;
+        mScanPending = false;
         mConnected = false;
         mCars = [];
         mTried = 0;
@@ -121,18 +129,51 @@ class TeslaBleManager extends Ble.BleDelegate {
         mLastRxMs = null;
         mWriteQueue = [];
         mWriting = false;
+        // The timeout also covers waiting for the profile registration below.
+        mScanTimer = new Timer.Timer();
+        mScanTimer.start(method(:onScanTimeout), SCAN_TIMEOUT_MS, false);
+        if (!mRegistered) {
+            // Scanning before the profile is registered would connect to a car
+            // whose service the SDK cannot see. Start once it is registered.
+            TeslaLog.add("profile not registered yet");
+            mScanPending = true;
+            setup();
+            if (!mRegistered) {
+                mRegisterTimer = new Timer.Timer();
+                mRegisterTimer.start(method(:onRegisterWait), REGISTER_WAIT_MS, false);
+                return;
+            }
+        }
         startScan();
     }
 
+    // The registration answer never came (it doesn't in the simulator): scan
+    // anyway, as builds before this check did. If the profile really is
+    // missing, connecting then fails with a clear "service not found".
+    function onRegisterWait() {
+        mRegisterTimer = null;
+        if (mScanPending) {
+            TeslaLog.add("no profile answer, scanning anyway");
+            startScan();
+        }
+    }
+
     hidden function startScan() {
+        if (mRegisterTimer != null) {
+            mRegisterTimer.stop();
+            mRegisterTimer = null;
+        }
+        mScanPending = false;
+        var conns = (Ble has :getAvailableConnectionCount) ? Ble.getAvailableConnectionCount() : -1;
+        TeslaLog.add("scan, free conns " + conns);
         mScanning = true;
         Ble.setScanState(Ble.SCAN_STATE_SCANNING);
-        mScanTimer = new Timer.Timer();
-        mScanTimer.start(method(:onScanTimeout), SCAN_TIMEOUT_MS, false);
     }
 
     function onScanTimeout() {
+        mScanTimer = null;
         if (mScanning) {
+            TeslaLog.add("scan timeout, heard " + mHeard + ", beacons " + mCars.size());
             stopScan();
             mListener.onBleError(mHeard == 0
                 ? "No Bluetooth signals heard. Restart the watch."
@@ -160,6 +201,11 @@ class TeslaBleManager extends Ble.BleDelegate {
     }
 
     function disconnect() {
+        mScanPending = false; // a late profile registration must not start a scan
+        if (mRegisterTimer != null) {
+            mRegisterTimer.stop();
+            mRegisterTimer = null;
+        }
         stopScan();
         dropDevice();
     }
@@ -167,6 +213,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     // Send a complete protocol message: prepend the 2-byte big-endian length,
     // split into chunks, and queue them.
     function send(message) {
+        TeslaLog.add("tx " + message.size() + "B " + TeslaLog.fields(message));
         var framed = []b;
         var len = message.size();
         framed.add((len >> 8) & 0xff);
@@ -210,10 +257,15 @@ class TeslaBleManager extends Ble.BleDelegate {
     // --- BleDelegate callbacks ---------------------------------------------
 
     function onProfileRegister(uuid, status) {
+        TeslaLog.add("profile status " + status);
         if (status == Ble.STATUS_SUCCESS) {
             mRegistered = true;
-        } else {
-            mListener.onBleError("Profile register failed");
+            if (mScanPending) {
+                startScan();
+            }
+        } else if (mScanPending) {
+            mScanPending = false;
+            mListener.onBleError("Bluetooth setup failed. Restart the watch.");
         }
     }
 
@@ -231,6 +283,7 @@ class TeslaBleManager extends Ble.BleDelegate {
             }
             var kind = TeslaAdv.classify(r.getDeviceName(), r.getRawData(), apple, mTargetName);
             if (kind == TeslaAdv.KIND_OURS) {
+                TeslaLog.add("our car by name, rssi " + r.getRssi());
                 stopScan();
                 mByName = true;
                 pairWith(r);
@@ -273,6 +326,11 @@ class TeslaBleManager extends Ble.BleDelegate {
     // Beacons were collected for GATHER_MS without seeing our car's name.
     function onGathered() {
         if (mScanning && mCars.size() > 0) {
+            var rssi = "";
+            for (var i = 0; i < mCars.size(); i++) {
+                rssi += (i > 0 ? "," : "") + mCars[i][1];
+            }
+            TeslaLog.add("beacons rssi " + rssi + " (heard " + mHeard + ")");
             stopScan();
             mTried = 0;
             pairWith(mCars[0][0]);
@@ -280,6 +338,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     }
 
     hidden function pairWith(result) {
+        TeslaLog.add("connecting, rssi " + result.getRssi());
         mConnected = false;
         try {
             mDevice = Ble.pairDevice(result);
@@ -296,6 +355,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     }
 
     function onConnectTimeout() {
+        TeslaLog.add("connect timeout");
         mScanTimer = null;
         mListener.onBleError("Car found but no connection. Choose Continue if the watch asks.");
     }
@@ -307,6 +367,7 @@ class TeslaBleManager extends Ble.BleDelegate {
             return false;
         }
         mTried++;
+        TeslaLog.add("not our car, trying beacon " + (mTried + 1));
         dropDevice();
         mInputBuffer = []b;
         mLastRxMs = null;
@@ -341,6 +402,7 @@ class TeslaBleManager extends Ble.BleDelegate {
         if (mDevice == null) {
             return;
         }
+        TeslaLog.add("conn state " + state);
         if (state == Ble.CONNECTION_STATE_CONNECTED) {
             stopScanTimer();
             mDevice = device;
@@ -379,6 +441,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     }
 
     function onDescriptorWrite(descriptor, status) {
+        TeslaLog.add("subscribe status " + status);
         if (status == Ble.STATUS_SUCCESS) {
             mListener.onBleReady();
         } else {
@@ -401,6 +464,9 @@ class TeslaBleManager extends Ble.BleDelegate {
             mInputBuffer = []b;
         }
         mLastRxMs = now;
+        if (mInputBuffer.size() == 0) {
+            mMsgStartMs = now;
+        }
         mInputBuffer.addAll(value);
         drainInput();
     }
@@ -418,8 +484,16 @@ class TeslaBleManager extends Ble.BleDelegate {
             }
             var message = mInputBuffer.slice(2, 2 + len);
             mInputBuffer = mInputBuffer.slice(2 + len, mInputBuffer.size());
+            mLastMsgStartMs = mMsgStartMs;
+            mMsgStartMs = System.getTimer(); // a following message starts now
+            TeslaLog.add("rx " + len + "B " + TeslaLog.fields(message));
             mListener.onBleMessage(message);
         }
+    }
+
+    // When the first chunk of the message last passed to onBleMessage arrived.
+    function lastMessageStartedAt() {
+        return mLastMsgStartMs;
     }
 
     function onCharacteristicRead(characteristic, status, value) {
