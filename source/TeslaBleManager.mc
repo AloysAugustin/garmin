@@ -58,6 +58,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     hidden var mByName;            // the car was identified by its name
     hidden var mHeard;             // advertisements seen in this scan
 
+    hidden var mRxChunks;          // chunks received since connect()
     hidden var mScanPending;       // connect() waits for the profile registration
     hidden var mRegisterTimer;     // gives up waiting for it, see onRegisterWait
     hidden var mMsgStartMs;        // when the first chunk of the buffered message came
@@ -79,6 +80,7 @@ class TeslaBleManager extends Ble.BleDelegate {
         mScanning = false;
         mRegistered = false;
         mScanPending = false;
+        mRxChunks = 0;
         mConnected = false;
         mCars = [];
         mTried = 0;
@@ -129,6 +131,7 @@ class TeslaBleManager extends Ble.BleDelegate {
         mLastRxMs = null;
         mWriteQueue = [];
         mWriting = false;
+        mRxChunks = 0;
         // The timeout also covers waiting for the profile registration below.
         mScanTimer = new Timer.Timer();
         mScanTimer.start(method(:onScanTimeout), SCAN_TIMEOUT_MS, false);
@@ -461,7 +464,14 @@ class TeslaBleManager extends Ble.BleDelegate {
     function onCharacteristicWrite(characteristic, status) {
         if (status != Ble.STATUS_SUCCESS) {
             mWriting = false;
+            TeslaLog.add("write status " + status);
             mListener.onBleError("Write rejected by vehicle");
+            return;
+        }
+        if (mWriteQueue.size() == 0) {
+            mWriting = false;
+            TeslaLog.add("tx done");
+            mListener.onBleSent();
             return;
         }
         writeNext();
@@ -469,7 +479,12 @@ class TeslaBleManager extends Ble.BleDelegate {
 
     function onCharacteristicChanged(characteristic, value) {
         var now = System.getTimer();
-        if (mLastRxMs != null && now - mLastRxMs > RX_TIMEOUT_MS) {
+        mRxChunks++;
+        if (mRxChunks == 1) {
+            TeslaLog.add("rx first chunk " + value.size() + "B");
+        }
+        if (mLastRxMs != null && now - mLastRxMs > RX_TIMEOUT_MS && mInputBuffer.size() > 0) {
+            TeslaLog.add("rx dropped partial " + mInputBuffer.size() + "B");
             mInputBuffer = []b;
         }
         mLastRxMs = now;
@@ -498,6 +513,10 @@ class TeslaBleManager extends Ble.BleDelegate {
             TeslaLog.add("rx " + len + "B " + TeslaLog.fields(message));
             mListener.onBleMessage(message);
         }
+    }
+
+    function rxChunks() {
+        return mRxChunks;
     }
 
     // When the first chunk of the message last passed to onBleMessage arrived.

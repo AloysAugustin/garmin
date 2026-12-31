@@ -30,6 +30,14 @@ fenix7, venu3):
   was rebuilt for this fix** (owner's request): the other 117 `.prg` in
   `dist/` are older and still have the crash; run `tools/build-dist.sh`
   before publishing them.
+- **First car test after the crash fix:** pairing worked (key listed in the
+  car) but the watch kept waiting for a pairing reply that never comes
+  (Tesla's client doesn't wait for one): it now finishes once the request is
+  written. Lock then ended with "No response from vehicle" after
+  "Authenticating...": no handshake reply was accepted. Unknown yet whether
+  nothing arrived or replies were dropped; errors while handling a reply were
+  swallowed silently and are now logged, with chunk counts. Next: read the
+  Debug log after a Lock.
 - New **Debug log** menu item: last ~80 steps (scan, rssi, connection state,
   tx/rx sizes and protobuf fields, faults, result), kept across restarts.
   No keys or VIN. Ask the owner for a photo of it after a failed try.

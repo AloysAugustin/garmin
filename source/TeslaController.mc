@@ -232,6 +232,8 @@ class TeslaController {
                 handleCommandResponse(routable);
             }
         } catch (e) {
+            // Logged, not shown: the reply timer still ends the attempt.
+            TeslaLog.add("error in reply: " + e.getErrorMessage());
             return;
         }
     }
@@ -505,6 +507,16 @@ class TeslaController {
         return "Pairing failed (code " + info + ")";
     }
 
+    // Every chunk of our last message was written. The add-key request gets
+    // no reply we can rely on (Tesla's client and the tested Garmin app don't
+    // wait for one either): the car now waits for the key card and the
+    // touchscreen, so we are done.
+    function onBleSent() {
+        if (mState == STATE_WAIT_PAIR) {
+            result(true, "Request sent. Tap your key card on the console, then confirm on the car screen.");
+        }
+    }
+
     // A Tesla was picked and is being connected.
     function onBleFound() {
         report("Connecting...");
@@ -575,6 +587,7 @@ class TeslaController {
     }
 
     hidden function result(ok, msg) {
+        TeslaLog.add("rx chunks " + mBle.rxChunks());
         TeslaLog.add((ok ? "done: " : "failed: ") + msg);
         TeslaLog.save();
         clearReplyTimer();
