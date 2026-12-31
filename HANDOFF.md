@@ -3,7 +3,17 @@
 Read `AGENTS.md` first: build mechanics, Monkey C / Connect IQ gotchas, and
 the Docker simulator recipe. This file covers what's next.
 
-## UNTESTED branch `tmp/ble-discovery-fix` (2026-12-31)
+## BLE discovery fix (merged 2026-12-31, untested on the car)
+
+Built and tested 2026-12-31 (SDK 9.3.1): 32 unit tests pass in the simulator
+on instinct2, fenix7 and venu3 (incl. the new `AdvTests`); the scan path runs
+in the simulator (no radio there, so it ends with "No Bluetooth signals
+heard"); `tools/make-set.py` matches the simulator's own `.SET` format byte
+for byte and now also takes `encrypt=`, `allowDrive=`, `drivePin=`. README
+and the *Vehicle* screen now explain `.SET` files for sideloaded apps.
+`dist/` rebuilt and merged to `main`. **Next: sideload and retry pairing.**
+
+Original notes (from the session that wrote it):
 
 First try on a real Instinct 2 and a real car. The `dist/` build installs, runs,
 reads the VIN from a `.SET` file (`tools/make-set.py`) and generates its key,
@@ -24,10 +34,8 @@ reading code and other people's findings, **not compiled and not tested**:
 Beacon layout, timings and the last point come from the notes and code of
 https://github.com/jiachengzhang1/garmin (tested on a Model 3).
 
-To do: build, run the unit tests (new: `AdvTests.mc`), rebuild `dist/`, merge
-to `main`, sideload, retry pairing. Needs `CIQ_TOKEN` for the device files.
-Also fix the README and the watch's *Vehicle* screen, which say to set the VIN
-in Garmin Connect: sideloaded apps have no settings page there.
+Done since: build, unit tests, `dist/`, merge, README / *Vehicle* screen.
+Left: sideload and retry pairing on the car.
 
 Tesla's spec was rechecked on 2026-12-31: it adds detached AES-GCM, for
 infotainment only, and says BLE clients should use AES-GCM. HMAC (our default)

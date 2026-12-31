@@ -32,7 +32,7 @@ class InfoView extends WatchUi.View {
             title = "Vehicle";
             value = mKey.hasVin() ? mKey.vin() : "(not set)";
             hint = (mKey.encrypts() ? "Encryption on (AES-GCM)." : "Encryption off.")
-                + " Set in Garmin Connect.";
+                + " Settings: see README.";
         } else {
             title = "My key";
             // Show a short fingerprint; the full key is long. The fingerprint is

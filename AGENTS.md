@@ -186,6 +186,15 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
   an Apple Silicon Mac (emulated). No app or test has been run in it yet.
   `docker build --platform linux/amd64 -t ciqsim - < tools/ciqsim.Dockerfile`,
   then mount the repo on `/proj` and device files on `/root/.Garmin/ConnectIQ`.
+- **In this cloud container (Ubuntu 24.04) the 9.3.1 simulator runs on the
+  host, no Docker** (verified 2026-12-31): `apt-get install -y
+  libwebkit2gtk-4.1-0 libgtk-3-0t64 libusb-1.0-0 libsm6 libxxf86vm1
+  libsecret-1-0 libgl1 xdotool imagemagick`, start `Xvfb :99`, run
+  `./simulator` from the SDK `bin/` with `DISPLAY=:99`, then `monkeydo`.
+  `tools/sim-shot.sh` targets the Docker container; on the host call
+  `xdotool`/`import` directly (same coordinates). `monkeydo` wipes the
+  simulator's `GARMIN/APPS/SETTINGS/*.SET` when it installs an app, so a
+  `.SET` can't be tested that way.
 - With SDK 9.3.0: the **GUI simulator cannot run on the host** (it links the EOL
   `webkit2gtk-4.0`; the host is Ubuntu 24.04). **It runs in Docker** (verified
   2026-10-26): `yulrizka/connectiq:latest` is Ubuntu 22.04 with the WebKit 4.0
@@ -239,7 +248,8 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
 - `minApiLevel` is **3.1.0** (was 3.3.0 for no recorded reason): that adds
   vívoactive 3 Music/LTE, FR 645 Music and D2 Air, whose last firmware is
   API 3.1–3.2 but has every API used. Tests pass on vívoactive 3 Music.
-- Unit tests: 29 (incl. Drive) pass on instinct2, venu3 and vivoactive3m;
+- Unit tests: 32 (incl. beacon `AdvTests`, SDK 9.3.1) pass on instinct2,
+  fenix7 and venu3; 29 (incl. Drive) on instinct2, venu3 and vivoactive3m;
   25 (since AES-GCM) on instinct2, fenix7 and venu3 (23 of
   them also on instinct2x, venusq2m and vivoactive3m); the earlier 15 also on fr55, instinctcrossover,
   instincte40mm and instinct3amoled45mm. A GCM command encrypt takes ~2 ms

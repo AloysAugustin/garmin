@@ -188,7 +188,18 @@ been tried by the author; the others are built and checked in the simulator.
 4. **Eject** the drive and unplug. The app appears in your watch's app list
    (from the watch face: hold the middle/`MENU` button → look under Connect IQ
    apps / your activity-and-apps list).
-5. Continue with **Setup & usage** below (set your VIN, then pair).
+5. **Set your VIN.** Sideloaded apps have no settings page in Garmin Connect,
+   so the VIN goes on the watch as a settings file. Make it with
+   `tools/make-set.py` (Python 3, from this repo), named like the `.prg`:
+
+   ```bash
+   python3 tools/make-set.py dist/TeslaKey-instinct2.prg TeslaKey-instinct2.SET 5YJ3XXXXXXXXXXXXX
+   # optional: add encrypt=true, allowDrive=true drivePin=1234
+   ```
+
+   Copy it to **`GARMIN/APPS/SETTINGS/`**. Run it again to change a setting.
+   Never commit or share the `.SET` file: it holds your VIN (and Drive PIN).
+6. Continue with **Setup & usage** below (pair the watch).
 
 These binaries are signed with a project build key purely so they install; a
 Connect IQ device runs any validly-signed sideloaded app. If you'd rather sign
@@ -340,8 +351,10 @@ sideload it from the Connect IQ simulator / VS Code extension.
 
 ## Setup & usage
 
-1. **Set your VIN.** In the Garmin Connect mobile app, open the app's settings
-   and enter your 17-character VIN. (The VIN is used to derive the car's BLE
+1. **Set your VIN.** For an app installed from the Connect IQ Store: in the
+   Garmin Connect mobile app, open the app's settings and enter your
+   17-character VIN. For a sideloaded `.prg`: use a `.SET` file (Option A,
+   step 5). (The VIN is used to derive the car's BLE
    advertisement name and to personalize command signatures — it never leaves
    your Garmin account/watch.)
 2. **Pair the watch.** Choose *Pair this watch → Driver* (or *Owner*). Within a
