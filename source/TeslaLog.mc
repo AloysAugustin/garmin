@@ -34,12 +34,15 @@ module TeslaLog {
         gStart = System.getTimer();
         var t = Gregorian.info(Time.now(), Time.FORMAT_SHORT);
         append("== " + title + " " + t.hour.format("%02d") + ":" + t.min.format("%02d"));
+        save();
     }
 
-    // One step, prefixed with seconds since begin().
+    // One step, prefixed with seconds since begin(). Saved at once, so the
+    // steps before a crash are still there when the app is reopened.
     function add(msg) {
         var s = (System.getTimer() - gStart) / 100;
         append((s / 10) + "." + (s % 10) + " " + msg);
+        save();
     }
 
     function append(line) {
@@ -50,7 +53,6 @@ module TeslaLog {
         }
     }
 
-    // Persist (once per attempt, at its end: Storage writes are slow).
     function save() {
         try {
             Application.Storage.setValue(STORE, lines());

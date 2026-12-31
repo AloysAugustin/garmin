@@ -437,7 +437,16 @@ class TeslaBleManager extends Ble.BleDelegate {
         }
         // [0x02, 0x00] = enable indications, which is what Tesla's client
         // subscribes to on this characteristic (0x01 would be notifications).
-        cccd.requestWrite([0x02, 0x00]b, {});
+        // Descriptor.requestWrite takes ONE argument (unlike
+        // Characteristic.requestWrite): passing an options dictionary crashed
+        // a real Instinct 2 with "Too Many Arguments". The simulator has no
+        // BLE, so this path only runs on a watch next to a car.
+        TeslaLog.add("subscribing");
+        try {
+            cccd.requestWrite([0x02, 0x00]b);
+        } catch (e) {
+            mListener.onBleError("Could not subscribe to vehicle");
+        }
     }
 
     function onDescriptorWrite(descriptor, status) {

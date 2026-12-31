@@ -22,6 +22,14 @@ fenix7, venu3):
   for it (3 s, then scans anyway: the simulator never answers).
 - The car's clock is dated from the first chunk of the session info (replies
   arrive ~1 s per 20-byte chunk on a watch), capped at 10 s.
+- **Crash right after connecting** on the real Instinct 2 ("Too Many
+  Arguments"): `Descriptor.requestWrite` was given two arguments. Fixed (one
+  argument, exception caught). Every other BLE call was checked against the
+  device API (argument count and what it throws). The debug log is now saved
+  at every step, so it survives a crash. **Only `dist/TeslaKey-instinct2.prg`
+  was rebuilt for this fix** (owner's request): the other 117 `.prg` in
+  `dist/` are older and still have the crash; run `tools/build-dist.sh`
+  before publishing them.
 - New **Debug log** menu item: last ~80 steps (scan, rssi, connection state,
   tx/rx sizes and protobuf fields, faults, result), kept across restarts.
   No keys or VIN. Ask the owner for a photo of it after a failed try.

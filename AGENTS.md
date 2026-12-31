@@ -43,6 +43,14 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
 - **Compiling proves little.** Before 2026-10-26 the app compiled cleanly yet
   every crypto call crashed or produced wrong bytes at runtime (byte order,
   Array vs ByteArray). Always run the unit tests in the simulator.
+- **Wrong argument counts to Toybox APIs compile fine and crash at runtime**
+  ("Too Many Arguments"), because `typecheck = 0` and BLE objects are untyped.
+  `Descriptor.requestWrite(value)` takes ONE argument, unlike
+  `Characteristic.requestWrite(value, options)`; passing `{}` crashed a real
+  Instinct 2 right after connecting (2026-12-31). The simulator has no BLE, so
+  the whole connect/subscribe/exchange path never runs there: check every
+  Toybox call on that path against `<id>.api.debug.xml` (`<param>` count,
+  `@throws`), and wrap calls that throw.
 - `hidden` is only allowed inside classes, not modules. Functions take at most
   **9 arguments** (pass a dictionary instead).
 - Test-only modules (`(:test) module X`) are stripped from normal builds, so
