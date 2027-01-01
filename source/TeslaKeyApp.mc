@@ -1,6 +1,4 @@
 using Toybox.Application;
-using Toybox.WatchUi;
-using Toybox.System;
 
 // Application entry point. Owns the long-lived key store and controller.
 class TeslaKeyApp extends Application.AppBase {
@@ -29,14 +27,6 @@ class TeslaKeyApp extends Application.AppBase {
         if (mKey != null) {
             mKey.reloadSettings();
         }
-    }
-
-    function getController() {
-        return mController;
-    }
-
-    function getKey() {
-        return mKey;
     }
 
     function getInitialView() {

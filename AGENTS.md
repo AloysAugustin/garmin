@@ -19,10 +19,9 @@ The build needs the Connect IQ SDK **and** the per-device files, which the Garmi
 SDK Manager normally downloads from `developer.garmin.com`.
 
 Run `tools/ciq-setup.sh` first (SDK 9.3.0 + device files + fonts from Garmin).
-Both the normal build and the `--unit-test` build compile cleanly; the 29
-unit tests (+2 GCM timing tests) pass in the simulator (see "Multi-device
-support" for which watches). `tools/build-dist.sh` release-builds (`-r`) every manifest
-product into `dist/` and rewrites `dist/SHA256SUMS.txt`:
+The unit tests run in the simulator (see "Multi-device support" for which
+watches). `tools/build-dist.sh` release-builds (`-r`) every manifest product
+into `dist/` and rewrites `dist/SHA256SUMS.txt`, several at a time (`JOBS`):
 
 ```bash
 monkeyc -f monkey.jungle -o bin/TeslaKey.prg -y certs/developer_key.der -d instinct2
@@ -309,8 +308,10 @@ indications and write with response):
   chunks are too far apart: Tesla's client uses a 1 s limit. Not verified.)
 - **Except the add-key request**: CCCD 0x0002, write with response. Pairing
   worked that way, so it is left alone (`TeslaController.start`).
-- **Works on the real car** (build 05775ba): BLE test H verified, then Unlock
-  OK in 26.5 s, with a handshake.
+- **Works on the real car**: first with build 05775ba (Unlock OK in 26.5 s,
+  with a handshake), and the owner confirmed 372ff07 (6 tag bytes, up to 6
+  handshakes, stored session) on 2027-01-01. Not known from that: how often the
+  stored session was used, and how many handshakes a command needs.
 - **The end of a long reply is often lost, but there is no fixed limit.** In
   BLE test E/F/G only the first 3-6 of the 9 chunks of the session info reply
   came, then the car's next message started. With build 05775ba the first
@@ -333,7 +334,9 @@ indications and write with response):
     the 2-byte field 6 (`handle`, our guess for 2 bytes the real one has).
   - **We use a 1-byte routing address** (`TeslaKey.DEFAULT_ADDRESS_LENGTH`):
     shorter replies, and a tag that comes sooner. The car answers it (Tesla's
-    client always sends 16 bytes). 2 bytes or no address: not tried.
+    client always sends 16 bytes). 2 bytes or no address: not tried. No
+    address would make replies 5 bytes shorter: worth trying once the counter
+    gets near 16384.
   - `TeslaFramer` starts a new message at every chunk that looks like one
     (`00 1f 1a`, `00 xx 32`, `00 xx 3a`) and hands over an unfinished reply as
     truncated. `TeslaProto.parseTruncated` keeps complete fields only, plus
@@ -350,8 +353,7 @@ indications and write with response):
 - The car's own messages: 31 bytes starting `1a`, 41 bytes starting `32` (so
   `0x32` alone does not mean a reply; `isReplyStart` looks at the address).
 - **Stored session** (`TeslaKey` "Stored session", Storage `session`): a command
-  first uses the session of the last one, without a handshake. Not tried on
-  the car yet.
+  first uses the session of the last one, without a handshake.
   - The counter is stored in `buildCommand`, before the command is sent.
   - The car's clock is stored relative to `Time.now()` (`System.getTimer()`
     resets), converted once per handshake: doing it per command adds up
@@ -365,8 +367,7 @@ indications and write with response):
     session info, so it is long and may well be cut off: then the user has to
     repeat the command, which starts with a handshake.
   - It holds the shared key: never log it.
-- `TeslaBleManager.setLink(cccd, withResponse, gapMs)` sets this per
-  connection. Subscribing takes ~6 s; received chunks were up to 5 s apart
+- `TeslaBleManager.setLink(cccd, withResponse)` sets this per connection. Subscribing takes ~6 s; received chunks were up to 5 s apart
   with indications.
 - A write without response can get lost: if nothing (more) of a reply comes for
   10 s, or the reply was cut too early, the handshake is sent again, up to 6
@@ -384,17 +385,16 @@ indications and write with response):
   of the session info, up to 60 s back.
 - From the subscription to the end of an attempt the log stays in memory
   (`TeslaLog.hold()`/`release()`): the clean results above were measured that
-  way, and println/Storage in between could cost chunks. So a crash in that
+  way, and println in between could cost chunks. So a crash in that
   phase loses those lines; `CIQ_LOG.YML` still has the stack.
-- The menu's **BLE test** (`TeslaBleTest`) does only the handshake, up to 6 per
-  variant, with a routing address of H) 1 byte, I) 2 bytes, J) none, K) 16
-  bytes (control), stops at the first "SESSION VERIFIED" and stores that
-  length (Storage `addrLen`), which the commands then use. It prints received
-  chunks in full.
-- **Memory is tight on the Instinct 2** (94 KB; a Lock uses up to 77): the first version
-  of that full log crashed with "Out Of Memory", which unit tests don't show.
-  Received chunks are held as packed ByteArrays; a full log (170 entries)
-  peaks at 87 KB. Re-check in the real app when holding more.
+- The menu had a **BLE test** that tried the handshake with different link
+  settings (A-G) and address lengths (H-K); its results are the ones above. It
+  was removed once commands worked. If another watch model needs it, it is
+  `source/TeslaBleTest.mc` in commit 372ff07.
+- **Memory is tight on the Instinct 2** (94 KB; a Lock uses up to 79, with a
+  full log of 170 entries). Holding every received chunk in full once crashed
+  it with "Out Of Memory", which unit tests don't show. Re-check in the real
+  app when holding more.
 - **At most 3 timers can run at once** on instinct2 (measured in the
   simulator; a 4th is a fatal "Too Many Timers Error"). The app uses at most
   2; count them before adding one.
@@ -405,13 +405,19 @@ indications and write with response):
 
 ## Reading logs from a real watch
 
-- The menu's *Debug log* (`TeslaLog`) is kept in app Storage and also printed
-  with `System.println`. On a watch, println output goes to
+- `TeslaLog` only prints (`System.println`). On a watch that goes to
   `GARMIN/APPS/LOGS/<prg name>.TXT` **only if that file already exists**:
   create an empty `TeslaKey-instinct2.TXT` there over USB, run the app,
   reconnect USB and read it. Crashes are described in
-  `GARMIN/APPS/LOGS/CIQ_LOG.YML`. The owner reads logs over USB; the
-  on-watch log screen is slow.
+  `GARMIN/APPS/LOGS/CIQ_LOG.YML`.
+- **The log can't fill the watch.** Without that file nothing is written. With
+  it, the watch renames it to `.BAK` (replacing the last one) when it passes
+  5 KB, so about 10 KB at most; 64 KB from API 6.0 (SDK docs, "Debugging" and
+  the 6.0 changelog). So look in the `.BAK` too: an attempt is 1-4 KB.
+- The log used to be kept in Storage as well, for a menu item, which rewrote
+  up to 80 lines at most steps. Both are gone; `TeslaKey` deletes what was
+  stored (`STORE_OBSOLETE`). Storage now gets one small write per command (the
+  session).
 - An attempt's lines appear about half a second after it ends. `answer [46]
   error 2` is the car's decoded reply to a command. The last line is the time
   since the menu choice and `cached session`, `cached session refused` or `no
@@ -419,7 +425,7 @@ indications and write with response):
 - Lines: `w 20B 006e32 2310ms, 4 left` (a chunk written, first 3 bytes), `rx 20B 009c32` (a chunk
   received: size, first 3 bytes), `msg 156B [6,7,13,15]` (a complete message),
   `cut off 118B [6,7,15]` (a reply whose end was lost), `rx reset, lost 20B:
-  reason`. Under BLE test the `.TXT` has all bytes of each `rx` chunk.
+  reason`.
 
 ## UI / layout notes (checked in the simulator 2026-10-26)
 

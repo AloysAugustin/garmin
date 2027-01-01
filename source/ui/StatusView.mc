@@ -34,10 +34,6 @@ class StatusView extends WatchUi.View {
         WatchUi.requestUpdate();
     }
 
-    function isDone() {
-        return mDone;
-    }
-
     // --- Drawing ------------------------------------------------------------
 
     function onUpdate(dc) {

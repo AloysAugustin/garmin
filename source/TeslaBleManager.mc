@@ -6,8 +6,9 @@ using Toybox.Lang;
 // Low-level BLE transport for talking to a Tesla vehicle.
 //
 // The watch is the BLE central. It scans for the vehicle's advertisement (see
-// TeslaAdv), connects, enables notifications on the "from vehicle" characteristic, then exchanges length-prefixed protocol messages on
-// the "to/from vehicle" characteristics.
+// TeslaAdv), connects, enables notifications on the "from vehicle"
+// characteristic, then exchanges length-prefixed protocol messages on the
+// "to/from vehicle" characteristics.
 //
 // Connect IQ processes one GATT operation at a time, so writes are queued and
 // sent one chunk at a time, each after the previous write completes. Incoming
@@ -41,8 +42,6 @@ class TeslaBleManager extends Ble.BleDelegate {
     hidden var mListener;          // object receiving high-level callbacks
     hidden var mCccd;              // value written to subscribe, see setLink
     hidden var mWriteType;
-    hidden var mWriteGapMs;        // pause between two chunks, 0 for none
-    hidden var mGapTimer;
     hidden var mTargetName;        // expected advertisement local name
     hidden var mServiceUuid;
     hidden var mToUuid;
@@ -77,7 +76,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     function initialize(listener) {
         BleDelegate.initialize();
         mListener = listener;
-        setLink(CCCD_NOTIFY, false, 0);
+        setLink(CCCD_NOTIFY, false);
         mWriteQueue = [];
         mWriting = false;
         mFramer = new TeslaFramer();
@@ -96,18 +95,12 @@ class TeslaBleManager extends Ble.BleDelegate {
         mFromUuid = Ble.stringToUuid(FROM_VEHICLE_UUID);
     }
 
-    // Hand the callbacks to another object (TeslaBleTest borrows the link).
-    function setListener(listener) {
-        mListener = listener;
-    }
-
     // How the next connections subscribe and write. On a real Instinct 2
     // notifications without write response work; indications lose chunks and
     // write with response takes ~2.3 s per chunk (see AGENTS.md).
-    function setLink(cccd, withResponse, gapMs) {
+    function setLink(cccd, withResponse) {
         mCccd = cccd;
         mWriteType = withResponse ? Ble.WRITE_TYPE_WITH_RESPONSE : Ble.WRITE_TYPE_DEFAULT;
-        mWriteGapMs = gapMs;
     }
 
     // Must be called once, early, with BLE available. Registers the GATT
@@ -416,7 +409,6 @@ class TeslaBleManager extends Ble.BleDelegate {
     }
 
     hidden function dropDevice() {
-        stopGapTimer();
         mWriteChar = null;
         mConnected = false;
         if (mDevice != null) {
@@ -523,27 +515,7 @@ class TeslaBleManager extends Ble.BleDelegate {
             return;
         }
         mListener.onBleChunkSent();
-        if (mWriteGapMs > 0) {
-            stopGapTimer();
-            mGapTimer = new Timer.Timer();
-            mGapTimer.start(method(:onWriteGap), mWriteGapMs, false);
-        } else {
-            writeNext();
-        }
-    }
-
-    function onWriteGap() {
-        stopGapTimer();
-        if (mDevice != null && mWriting) {
-            writeNext();
-        }
-    }
-
-    hidden function stopGapTimer() {
-        if (mGapTimer != null) {
-            mGapTimer.stop();
-            mGapTimer = null;
-        }
+        writeNext();
     }
 
     // The routing address that replies to us carry.

@@ -133,11 +133,6 @@ class TeslaController {
         mSink = sink;
     }
 
-    // The BLE link, for TeslaBleTest. Only while not busy.
-    function ble() {
-        return mBle;
-    }
-
     function isBusy() {
         return mState != STATE_IDLE;
     }
@@ -172,9 +167,9 @@ class TeslaController {
         report("Searching for vehicle...");
         if (isPairing()) {
             // The add-key request is known to work exactly like this.
-            mBle.setLink(TeslaBleManager.CCCD_INDICATE, true, 0);
+            mBle.setLink(TeslaBleManager.CCCD_INDICATE, true);
         } else {
-            mBle.setLink(TeslaBleManager.CCCD_NOTIFY, false, 0);
+            mBle.setLink(TeslaBleManager.CCCD_NOTIFY, false);
         }
         mBle.connect(mKey.localName());
     }
@@ -449,7 +444,7 @@ class TeslaController {
     }
 
     // What arrived of a cut-off reply, for the log.
-    function describeCut(routable) {
+    hidden function describeCut(routable) {
         return ", cut off: session info " + (routable.hasKey(:sessionInfo) ? "complete" : "incomplete")
             + ", tag " + (routable.hasKey(:sessionInfoTag) ? routable[:sessionInfoTag].size() : 0) + "B";
     }

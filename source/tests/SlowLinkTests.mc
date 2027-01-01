@@ -10,18 +10,14 @@ class FakeBle {
     var disconnected = false;
 
     var connects = 0;
-    var listener = null;
     var links = [];
 
     function initialize() {
     }
     function setup() {
     }
-    function setListener(l) {
-        listener = l;
-    }
-    function setLink(cccd, withResponse, gapMs) {
-        links.add([cccd, withResponse, gapMs]);
+    function setLink(cccd, withResponse) {
+        links.add([cccd, withResponse]);
     }
     function setReplyAddress(address) {
     }
@@ -381,10 +377,10 @@ module SlowLinkTests {
     (:test)
     function testLinkSettings(logger) {
         var s = handshakeSent(TeslaController.INTENT_LOCK);
-        Test.assertEqual(s[1].links[0].toString(), [0x01, false, 0].toString());
+        Test.assertEqual(s[1].links[0].toString(), [0x01, false].toString());
         s[0].cancel();
         s = handshakeSent(TeslaController.INTENT_PAIR_OWNER);
-        Test.assertEqual(s[1].links[0].toString(), [0x02, true, 0].toString());
+        Test.assertEqual(s[1].links[0].toString(), [0x02, true].toString());
         Test.assertEqual(s[2].ok, true);
         return true;
     }

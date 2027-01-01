@@ -203,7 +203,6 @@ module TruncatedTests {
 
     // Starts Lock on a fake connection: [controller, ble, sink].
     function startLock() {
-        Application.Storage.deleteValue("addrLen");
         var key = new TeslaKey();
         key.setTestIdentity(TeslaCrypto.reverseBytes(hex(CryptoTests.CLIENT_PRIV)), CryptoTests.VIN, null);
         key.dropSession();

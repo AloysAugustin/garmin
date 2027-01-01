@@ -13,17 +13,16 @@ class TeslaKey {
 
     // Persisted storage keys.
     const STORE_PRIV = "clientPriv";
-    const STORE_PUB = "clientPub";
     const STORE_VIN = "vin";
-    const STORE_ADDRESS_LENGTH = "addrLen";
     const STORE_SESSION = "session";
+    // Written by earlier versions, deleted at the start.
+    const STORE_OBSOLETE = ["clientPub", "addrLen", "debugLog"];
 
     // Length of the routing address we ask the car to reply to. Tesla's client
     // uses 16 bytes, but the car repeats it in its reply, and an Instinct 2
     // often loses the end of that: the shorter the address, the sooner enough
-    // of the integrity tag has arrived. 1 byte works on a real car. The BLE
-    // test stores the length that worked.
-    const DEFAULT_ADDRESS_LENGTH = 1;
+    // of the integrity tag has arrived. 1 byte works on a real car.
+    const ADDRESS_LENGTH = 1;
 
     // How far in the future (vehicle seconds) a command is valid.
     const COMMAND_TTL = 30;
@@ -55,17 +54,15 @@ class TeslaKey {
     //     :replyCounters (counters of replies accepted for that command) }
     hidden var mSessions;
 
-    // The routing address for the current BLE connection: random, possibly
-    // empty (requests then have no from_destination).
+    // The routing address for the current BLE connection: random. May be empty
+    // in tests (requests then have no from_destination).
     hidden var mRoutingAddr;
-    hidden var mAddressLength;
 
     function initialize() {
         mSessions = {};
         loadKeyPair();
         loadVin();
         loadEncrypt();
-        loadAddressLength();
         newRoutingAddress();
     }
 
@@ -82,7 +79,9 @@ class TeslaKey {
             dropSession();
         }
         mPub = TeslaCrypto.publicKeyFromPrivate(mPriv);
-        Application.Storage.deleteValue(STORE_PUB);
+        for (var i = 0; i < STORE_OBSOLETE.size(); i++) {
+            Application.Storage.deleteValue(STORE_OBSOLETE[i]);
+        }
     }
 
     // Public key bytes (65-byte uncompressed point) - this is the identity the
@@ -169,31 +168,11 @@ class TeslaKey {
     // --- Connection-scoped state -------------------------------------------
 
     function newRoutingAddress() {
-        mRoutingAddr = mAddressLength == 0 ? []b : Cryptography.randomBytes(mAddressLength);
+        mRoutingAddr = Cryptography.randomBytes(ADDRESS_LENGTH);
     }
 
     function routingAddress() {
         return mRoutingAddr;
-    }
-
-    // Use the stored length again (after the BLE test tried others).
-    function loadAddressLength() {
-        var n = Application.Storage.getValue(STORE_ADDRESS_LENGTH);
-        mAddressLength = (n instanceof Lang.Number && n >= 0 && n <= 16)
-            ? n : DEFAULT_ADDRESS_LENGTH;
-    }
-
-    // For the next newRoutingAddress(); not stored.
-    function setAddressLength(n) {
-        mAddressLength = n;
-    }
-
-    function storeAddressLength() {
-        Application.Storage.setValue(STORE_ADDRESS_LENGTH, mAddressLength);
-    }
-
-    function addressLength() {
-        return mAddressLength;
     }
 
     // Drop all session state (e.g. on disconnect). The stored session stays.

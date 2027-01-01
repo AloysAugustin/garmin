@@ -305,7 +305,7 @@ module TeslaCrypto {
 
     // Lower-case hex of a ByteArray.
     function toHex(bytes) {
-        // Native: a loop over every byte of a BLE test log could take longer
+        // Native: a loop over every byte of a long log could take longer
         // than the watchdog allows.
         if (bytes.size() == 0) {
             return "";
