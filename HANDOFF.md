@@ -9,9 +9,8 @@ where things stand and what's next.
 - **It works on a real car** with the owner's Instinct 2: pairing, then
   commands (Unlock confirmed in the log; the owner confirmed build 372ff07).
   What it took is in AGENTS.md, "The real BLE link".
-- The app builds for 118 watches (SDK 9.3.1). `dist/` is being rebuilt from the
-  current source: until the commit after this one, only the Instinct 2 file
-  there has the working Bluetooth code. Only the Instinct 2 has been near a car;
+- The app builds for 118 watches (SDK 9.3.1). `dist/` holds release builds of
+  the current source for all of them (rebuilt 2027-01-01). Only the Instinct 2 has been near a car;
   which others ran the tests in the simulator: AGENTS.md, "Multi-device
   support".
 - The *Debug log* and *BLE test* menu items are gone. Logs are read over USB

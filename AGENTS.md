@@ -18,7 +18,7 @@ models supported) act as a standalone BLE key for a Tesla, speaking Tesla's docu
 The build needs the Connect IQ SDK **and** the per-device files, which the Garmin
 SDK Manager normally downloads from `developer.garmin.com`.
 
-Run `tools/ciq-setup.sh` first (SDK 9.3.0 + device files + fonts from Garmin).
+Run `tools/ciq-setup.sh` first (SDK 9.3.x + device files + fonts from Garmin).
 The unit tests run in the simulator (see "Multi-device support" for which
 watches). `tools/build-dist.sh` release-builds (`-r`) every manifest product
 into `dist/` and rewrites `dist/SHA256SUMS.txt`, several at a time (`JOBS`):
@@ -255,15 +255,14 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
 - `minApiLevel` is **3.1.0** (was 3.3.0 for no recorded reason): that adds
   vívoactive 3 Music/LTE, FR 645 Music and D2 Air, whose last firmware is
   API 3.1–3.2 but has every API used. Tests pass on vívoactive 3 Music.
-- Unit tests: 75 (incl. `SlowLinkTests`, `TruncatedTests`, `SessionCacheTests`,
-  `BleTestTests`) pass on instinct2
-  (2027-01-01);
-  34 on instinct2, fenix7 and venu3; 32 (incl. beacon `AdvTests`, SDK 9.3.1) pass on instinct2,
-  fenix7 and venu3; 29 (incl. Drive) on instinct2, venu3 and vivoactive3m;
-  25 (since AES-GCM) on instinct2, fenix7 and venu3 (23 of
-  them also on instinct2x, venusq2m and vivoactive3m); the earlier 15 also on fr55, instinctcrossover,
-  instincte40mm and instinct3amoled45mm. A GCM command encrypt takes ~2 ms
-  in the simulator after the GHASH speedup. `tools/build-dist.sh` builds all 118 (~8 min, 3.8 MB).
+- Unit tests: 73, all pass on instinct2, fenix7, venu3, vivoactive3m and fr55
+  (2027-01-01, SDK 9.3.1). Earlier versions of them also passed on instinct2x,
+  venusq2m, instinctcrossover, instincte40mm and instinct3amoled45mm. A GCM
+  command encrypt takes ~2 ms in the simulator after the GHASH speedup.
+  `tools/build-dist.sh` builds all 118 (6.6 MB, 7 min with 3 at a time).
+- The Instinct 2 family, Crossover and Descent G1 have the least memory for an
+  app (96 KB); every other watch has 128 KB or more. So check memory on
+  instinct2.
 - Simulator quirk: `BluetoothLowEnergy.registerProfile` fails with a fatal
   "System Error" (not the catchable `ProfileRegistrationException`) on about
   the 4th app launch in one simulator session — profiles are never released
