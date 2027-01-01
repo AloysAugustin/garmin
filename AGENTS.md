@@ -256,7 +256,8 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
 - `minApiLevel` is **3.1.0** (was 3.3.0 for no recorded reason): that adds
   vívoactive 3 Music/LTE, FR 645 Music and D2 Air, whose last firmware is
   API 3.1–3.2 but has every API used. Tests pass on vívoactive 3 Music.
-- Unit tests: 41 (incl. `SlowLinkTests`) pass on instinct2 (2027-01-01);
+- Unit tests: 45 (incl. `SlowLinkTests`, `BleTestTests`) pass on instinct2
+  (2027-01-01);
   34 on instinct2, fenix7 and venu3; 32 (incl. beacon `AdvTests`, SDK 9.3.1) pass on instinct2,
   fenix7 and venu3; 29 (incl. Drive) on instinct2, venu3 and vivoactive3m;
   25 (since AES-GCM) on instinct2, fenix7 and venu3 (23 of
@@ -307,6 +308,16 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
 - Commands are valid 60 s (`COMMAND_TTL`), 30 s after a
   TIME_TO_LIVE_TOO_LONG fault. The car's clock is dated from the first chunk
   of the session info, up to 60 s back.
+- **Received chunks get lost** (second log): tails without a head, two heads
+  in a row, and nothing after 33 s on a live connection. Cause unknown. The
+  menu's **BLE test** (`TeslaBleTest`) compares four ways to subscribe/write,
+  handshake only, and logs to memory while the link is busy
+  (`TeslaLog.hold()`/`release()`) in case println/Storage is what loses them.
+- **At most 3 timers can run at once** on instinct2 (measured in the
+  simulator; a 4th is a fatal "Too Many Timers Error"). The app uses at most
+  2; count them before adding one.
+- Register the GATT profile once: `setup()` ignores calls while a
+  registration is pending.
 - `source/tests/SlowLinkTests.mc` has a fake BLE layer and a fake car that
   answers a whole Lock: use it to test the controller without a radio.
 
@@ -319,7 +330,7 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
   reconnect USB and read it. Crashes are described in
   `GARMIN/APPS/LOGS/CIQ_LOG.YML`. The owner reads logs over USB; the
   on-watch log screen is slow.
-- Lines: `w 20B 2310ms, 4 left` (a chunk written), `rx 20B 009c32` (a chunk
+- Lines: `w 20B 006e32 2310ms, 4 left` (a chunk written, first 3 bytes), `rx 20B 009c32` (a chunk
   received: size, first 3 bytes), `msg 156B [6,7,13,15]` (a complete message),
   `rx reset, lost 20B: reason`.
 

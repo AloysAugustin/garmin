@@ -9,11 +9,22 @@ class FakeBle {
     var startedAt = null;
     var disconnected = false;
 
+    var connects = 0;
+    var listener = null;
+    var links = [];
+
     function initialize() {
     }
     function setup() {
     }
+    function setListener(l) {
+        listener = l;
+    }
+    function setLink(cccd, withResponse) {
+        links.add([cccd, withResponse]);
+    }
     function connect(name) {
+        connects++;
     }
     function send(message) {
         sent.add(message);

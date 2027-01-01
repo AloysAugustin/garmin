@@ -106,6 +106,11 @@ class TeslaController {
         mSink = sink;
     }
 
+    // The BLE link, for TeslaBleTest. Only while not busy.
+    function ble() {
+        return mBle;
+    }
+
     function isBusy() {
         return mState != STATE_IDLE;
     }
@@ -630,7 +635,7 @@ class TeslaController {
     }
 
     function onReplyTimeout() {
-        mReplyTimer = null;
+        clearReplyTimer();
         if (mState == STATE_WAIT_PAIR && mPairWaiting) {
             result(false, "Timed out waiting for key card.");
         } else if (mSentMs == null) {

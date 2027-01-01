@@ -22,18 +22,25 @@ class TeslaBleManager extends Ble.BleDelegate {
     // Conservative per-write chunk size. The vehicle reassembles using the
     // length prefix, so smaller chunks are always safe.
     const CHUNK_SIZE = 20;
+    // Client characteristic configuration values (may be combined).
+    const CCCD_NOTIFY = 0x01;
+    const CCCD_INDICATE = 0x02;
     const SCAN_TIMEOUT_MS = 20000;
     // After the first Tesla beacon, listen this long for stronger ones.
     const GATHER_MS = 1500;
     const MAX_CARS = 4;
     // Includes answering the watch's "unknown BLE" prompt.
     const CONNECT_TIMEOUT_MS = 30000;
+    // Seen to take 6 s on an Instinct 2.
+    const SUBSCRIBE_TIMEOUT_MS = 30000;
     // Ble.CONNECTION_STATE_REJECTED, which older API levels don't define.
     const CONNECTION_REJECTED = 2;
     // How long connect() waits for the profile registration before scanning.
     const REGISTER_WAIT_MS = 3000;
 
     hidden var mListener;          // object receiving high-level callbacks
+    hidden var mCccd;              // value written to subscribe, see setLink
+    hidden var mWriteType;
     hidden var mTargetName;        // expected advertisement local name
     hidden var mServiceUuid;
     hidden var mToUuid;
@@ -42,7 +49,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     hidden var mDevice;
     hidden var mWriteChar;
     hidden var mConnected;         // mDevice reached CONNECTED
-    hidden var mScanTimer;         // scan timeout, then connect timeout
+    hidden var mScanTimer;         // scan, then connect, then subscribe timeout
     hidden var mGatherTimer;
 
     hidden var mCars;              // [[ScanResult, rssi], ...] beacons, strongest first
@@ -59,19 +66,22 @@ class TeslaBleManager extends Ble.BleDelegate {
     hidden var mWriteQueue;        // array of ByteArray chunks pending write
     hidden var mWriting;
     hidden var mWriteStartMs;      // when the chunk being written was handed over
-    hidden var mWriteSize;         // its size
+    hidden var mWriteChunk;        // its bytes
     hidden var mFramer;            // reassembles incoming chunks
     hidden var mScanning;
     hidden var mRegistered;
+    hidden var mRegistering;       // registerProfile called, no answer yet
 
     function initialize(listener) {
         BleDelegate.initialize();
         mListener = listener;
+        setLink(CCCD_INDICATE, true);
         mWriteQueue = [];
         mWriting = false;
         mFramer = new TeslaFramer();
         mScanning = false;
         mRegistered = false;
+        mRegistering = false;
         mScanPending = false;
         mRxChunks = 0;
         mConnected = false;
@@ -84,22 +94,26 @@ class TeslaBleManager extends Ble.BleDelegate {
         mFromUuid = Ble.stringToUuid(FROM_VEHICLE_UUID);
     }
 
+    // Hand the callbacks to another object (TeslaBleTest borrows the link).
+    function setListener(listener) {
+        mListener = listener;
+    }
+
+    // How the next connections subscribe and write.
+    function setLink(cccd, withResponse) {
+        mCccd = cccd;
+        mWriteType = withResponse ? Ble.WRITE_TYPE_WITH_RESPONSE : Ble.WRITE_TYPE_DEFAULT;
+    }
+
     // Must be called once, early, with BLE available. Registers the GATT
-    // profile so the SDK knows which service/characteristics to expose.
+    // profile so the SDK knows which service/characteristics to expose. Safe
+    // to call again: a pending or finished registration is not repeated.
     function setup() {
         Ble.setDelegate(self);
-        if (!mRegistered) {
+        if (!mRegistered && !mRegistering) {
+            mRegistering = true;
             try {
-                Ble.registerProfile({
-                    :uuid => mServiceUuid,
-                    :characteristics => [
-                        { :uuid => mToUuid },
-                        {
-                            :uuid => mFromUuid,
-                            :descriptors => [ Ble.cccdUuid() ]
-                        }
-                    ]
-                });
+                registerProfile();
                 // mRegistered flips true in onProfileRegister.
             } catch (e instanceof Ble.ProfileRegistrationException) {
                 // The system already holds the maximum number of profiles
@@ -107,8 +121,22 @@ class TeslaBleManager extends Ble.BleDelegate {
                 // if the profile really is missing, connecting reports
                 // "Tesla service not found".
                 mRegistered = true;
+                mRegistering = false;
             }
         }
+    }
+
+    hidden function registerProfile() {
+        Ble.registerProfile({
+            :uuid => mServiceUuid,
+            :characteristics => [
+                { :uuid => mToUuid },
+                {
+                    :uuid => mFromUuid,
+                    :descriptors => [ Ble.cccdUuid() ]
+                }
+            ]
+        });
     }
 
     // Begin connecting to the vehicle whose advertisement local name is `name`.
@@ -132,7 +160,7 @@ class TeslaBleManager extends Ble.BleDelegate {
             // whose service the SDK cannot see. Start once it is registered.
             TeslaLog.add("profile not registered yet");
             mScanPending = true;
-            setup();
+            setup(); // registers only if the one from startup failed
             if (!mRegistered) {
                 mRegisterTimer = new Timer.Timer();
                 mRegisterTimer.start(method(:onRegisterWait), REGISTER_WAIT_MS, false);
@@ -208,7 +236,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     // Send a complete protocol message: prepend the 2-byte big-endian length,
     // split into chunks, and queue them.
     function send(message) {
-        TeslaLog.add("tx " + message.size() + "B " + TeslaLog.fields(message));
+        TeslaLog.message("tx", message);
         var framed = []b;
         var len = message.size();
         framed.add((len >> 8) & 0xff);
@@ -241,10 +269,10 @@ class TeslaBleManager extends Ble.BleDelegate {
         mWriting = true;
         mWriteStartMs = System.getTimer();
         var chunk = mWriteQueue[0];
-        mWriteSize = chunk.size();
+        mWriteChunk = chunk;
         mWriteQueue = mWriteQueue.slice(1, mWriteQueue.size());
         try {
-            mWriteChar.requestWrite(chunk, { :writeType => Ble.WRITE_TYPE_WITH_RESPONSE });
+            mWriteChar.requestWrite(chunk, { :writeType => mWriteType });
         } catch (e) {
             mWriting = false;
             mListener.onBleError("Write failed");
@@ -255,6 +283,7 @@ class TeslaBleManager extends Ble.BleDelegate {
 
     function onProfileRegister(uuid, status) {
         TeslaLog.add("profile status " + status);
+        mRegistering = false;
         if (status == Ble.STATUS_SUCCESS) {
             mRegistered = true;
             if (mScanPending) {
@@ -431,24 +460,35 @@ class TeslaBleManager extends Ble.BleDelegate {
             mListener.onBleError("CCCD not found");
             return;
         }
-        // [0x02, 0x00] = enable indications, which is what Tesla's client
-        // subscribes to on this characteristic (0x01 would be notifications).
+        // Normally CCCD_INDICATE, which is what Tesla's client subscribes to.
         // Descriptor.requestWrite takes ONE argument (unlike
         // Characteristic.requestWrite): passing an options dictionary crashed
         // a real Instinct 2 with "Too Many Arguments". The simulator has no
         // BLE, so this path only runs on a watch next to a car.
-        TeslaLog.add("subscribing");
+        var value = []b;
+        value.add(mCccd);
+        value.add(0x00);
+        TeslaLog.add("subscribing, cccd " + mCccd);
         try {
-            cccd.requestWrite([0x02, 0x00]b);
+            cccd.requestWrite(value);
+            mScanTimer = new Timer.Timer();
+            mScanTimer.start(method(:onSubscribeTimeout), SUBSCRIBE_TIMEOUT_MS, false);
         } catch (e) {
             mListener.onBleError("Could not subscribe to vehicle");
         }
+    }
+
+    function onSubscribeTimeout() {
+        stopScanTimer();
+        TeslaLog.add("subscribe timeout");
+        mListener.onBleError("Could not subscribe to vehicle");
     }
 
     function onDescriptorWrite(descriptor, status) {
         if (mDevice == null) {
             return; // cancelled meanwhile (subscribing can take 6 s)
         }
+        stopScanTimer();
         TeslaLog.add("subscribe status " + status);
         if (status == Ble.STATUS_SUCCESS) {
             mListener.onBleReady();
@@ -461,7 +501,7 @@ class TeslaBleManager extends Ble.BleDelegate {
         if (mDevice == null || !mWriting) {
             return; // late, from an attempt that is over
         }
-        TeslaLog.chunk("w " + mWriteSize + "B " + (System.getTimer() - mWriteStartMs) + "ms, "
+        TeslaLog.chunk("w", mWriteChunk, (System.getTimer() - mWriteStartMs) + "ms, "
             + mWriteQueue.size() + " left");
         if (status != Ble.STATUS_SUCCESS) {
             mWriting = false;
@@ -484,8 +524,7 @@ class TeslaBleManager extends Ble.BleDelegate {
             return; // late, from an attempt that is over
         }
         mRxChunks++;
-        TeslaLog.chunk("rx " + value.size() + "B " + TeslaCrypto.toHex(
-            value.slice(0, value.size() < 3 ? value.size() : 3)));
+        TeslaLog.chunk("rx", value, null);
         var messages = mFramer.push(value, System.getTimer());
         if (mFramer.replyInProgress()) {
             mListener.onBleReplyChunk();
@@ -493,7 +532,7 @@ class TeslaBleManager extends Ble.BleDelegate {
         for (var i = 0; i < messages.size() && mDevice != null; i++) {
             var message = messages[i][0];
             mLastMsgStartMs = messages[i][1];
-            TeslaLog.add("msg " + message.size() + "B " + TeslaLog.fields(message));
+            TeslaLog.message("msg", message);
             mListener.onBleMessage(message);
         }
     }

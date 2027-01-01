@@ -40,8 +40,14 @@ fenix7, venu3):
 - **Cause found in the next log (2027-01-01): the link is very slow** (see
   AGENTS.md). The reply was being cut up by the 3 s gap rule and the 40 s
   timer started before the write. Fixed; a Lock should now take about 1.5-2
-  minutes. **Next: retry Lock on the car** and read
-  `GARMIN/APPS/LOGS/TeslaKey-instinct2.TXT`.
+  minutes.
+- **Third log: chunks of replies are lost**, no start of the handshake reply
+  (0x32) was ever seen. The profile was also registered twice (fixed).
+  **Next: run *BLE test* next to the car** (about 5 minutes) and read the
+  summary at the end of `GARMIN/APPS/LOGS/TeslaKey-instinct2.TXT`. If variant
+  A (same settings as Lock, silent log) works, the logging itself loses
+  chunks: use `TeslaLog.hold()` for normal commands too. Otherwise switch to
+  the variant that works (`TeslaBleManager.setLink`).
 - Speed-ups to try once Lock works: cache the session between uses
   (protocol.md "Caching session state": skips the handshake, about half the
   time), and writing without response (unknown whether the car accepts it).

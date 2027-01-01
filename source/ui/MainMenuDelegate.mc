@@ -53,6 +53,12 @@ class MainMenuDelegate extends WatchUi.Menu2InputDelegate {
         } else if (id == :log) {
             var logView = new LogView();
             WatchUi.pushView(logView, new LogDelegate(logView), WatchUi.SLIDE_LEFT);
+        } else if (id == :bleTest) {
+            var test = new TeslaBleTest(mKey, mController);
+            var testView = new StatusView("BLE test");
+            test.setSink(testView);
+            WatchUi.pushView(testView, new StatusDelegate(test), WatchUi.SLIDE_LEFT);
+            test.start();
         } else if (id == :vin) {
             WatchUi.pushView(new InfoView(InfoView.MODE_VIN, mKey), new InfoDelegate(), WatchUi.SLIDE_LEFT);
         }

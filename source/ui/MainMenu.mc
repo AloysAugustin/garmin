@@ -17,6 +17,7 @@ class MainMenu extends WatchUi.Menu2 {
         addItem(new WatchUi.MenuItem("My key", "Show public key", :mykey, {}));
         addItem(new WatchUi.MenuItem("Vehicle", "VIN status", :vin, {}));
         addItem(new WatchUi.MenuItem("Debug log", "Last attempts", :log, {}));
+        addItem(new WatchUi.MenuItem("BLE test", "Handshake only", :bleTest, {}));
     }
 }
 

@@ -14,11 +14,14 @@ module TeslaLog {
     const MAX_LINES = 80;
     // chunk() lines are saved at most this often.
     const SAVE_INTERVAL_MS = 5000;
+    // Most entries kept in memory between hold() and release().
+    const MAX_HELD = 150;
     const STORE = "debugLog";
 
     var gLines = null;
     var gStart = 0;
     var gSavedMs = 0;
+    var gHeld = null;     // entries of a hold(), null when not holding
 
     function lines() {
         if (gLines == null) {
@@ -44,23 +47,85 @@ module TeslaLog {
     // One step, prefixed with seconds since begin(). Saved at once, so the
     // steps before a crash are still there when the app is reopened.
     function add(msg) {
-        append(stamp() + " " + msg);
-        save();
-    }
-
-    // A line for one BLE chunk. There are many, and each save rewrites the
-    // whole log to flash while the link is busy, so save only now and then
-    // (the next add() does too).
-    function chunk(msg) {
-        append(stamp() + " " + msg);
-        if (System.getTimer() - gSavedMs > SAVE_INTERVAL_MS) {
+        if (!keep(msg, null, null)) {
+            append(format([System.getTimer(), msg, null, null]));
             save();
         }
     }
 
-    function stamp() {
-        var s = (System.getTimer() - gStart) / 100;
-        return (s / 10) + "." + (s % 10);
+    // One BLE chunk: `kind` ("rx", "w"), its bytes and an optional note. There
+    // are many, and each save rewrites the whole log to flash while the link
+    // is busy, so save only now and then (the next add() does too).
+    function chunk(kind, bytes, note) {
+        if (!keep(kind, bytes, note)) {
+            append(format([System.getTimer(), kind, bytes, note]));
+            if (System.getTimer() - gSavedMs > SAVE_INTERVAL_MS) {
+                save();
+            }
+        }
+    }
+
+    // One complete message: `kind` ("tx", "msg") and its bytes.
+    function message(kind, bytes) {
+        if (!keep(kind, bytes, :fields)) {
+            append(format([System.getTimer(), kind, bytes, :fields]));
+            save();
+        }
+    }
+
+    // --- Silent logging -------------------------------------------------------
+    //
+    // Between hold() and release() entries only go to memory, unformatted: no
+    // println, no Storage and no protobuf decoding while the link is busy.
+
+    function hold() {
+        gHeld = [];
+    }
+
+    // The entries so far: [[time, text or kind, bytes, note], ...].
+    function held() {
+        return gHeld == null ? [] : gHeld;
+    }
+
+    // Write out everything held, with the times it happened, and stop holding.
+    function release() {
+        var entries = held();
+        gHeld = null;
+        for (var i = 0; i < entries.size(); i++) {
+            append(format(entries[i]));
+        }
+        if (entries.size() >= MAX_HELD) {
+            append("(log full, later entries lost)");
+        }
+        save();
+    }
+
+    function keep(text, bytes, note) {
+        if (gHeld == null) {
+            return false;
+        }
+        if (gHeld.size() < MAX_HELD) {
+            gHeld.add([System.getTimer(), text, bytes, note]);
+        }
+        return true;
+    }
+
+    // "12.3 rx 20B 009c32" from [time, kind, bytes, note].
+    function format(entry) {
+        var s = (entry[0] - gStart) / 100;
+        var line = (s / 10) + "." + (s % 10) + " " + entry[1];
+        var bytes = entry[2];
+        if (bytes != null) {
+            line += " " + bytes.size() + "B ";
+            if (entry[3] == :fields) {
+                return line + fields(bytes);
+            }
+            line += TeslaCrypto.toHex(bytes.slice(0, bytes.size() < 3 ? bytes.size() : 3));
+            if (entry[3] != null) {
+                line += " " + entry[3];
+            }
+        }
+        return line;
     }
 
     function append(line) {
