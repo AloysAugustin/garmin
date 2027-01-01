@@ -5,7 +5,8 @@ using Toybox.Time.Gregorian;
 using Toybox.Lang;
 
 // A short on-watch debug log of the last attempts (menu: Debug log), so a
-// failure at the car can be diagnosed without a computer. It records steps,
+// failure at the car can be diagnosed without a computer. Each line is also
+// printed, for GARMIN/APPS/LOGS/<prg name>.TXT (see append). It records steps,
 // sizes, protobuf field numbers, signal strengths and status codes only:
 // never keys, session keys, the VIN or message contents.
 module TeslaLog {
@@ -46,6 +47,10 @@ module TeslaLog {
     }
 
     function append(line) {
+        // Also to the device log: on a watch, System.println goes to
+        // GARMIN/APPS/LOGS/<prg name>.TXT if that file exists (create it
+        // empty over USB), so the log can be read on a computer.
+        System.println(line);
         var l = lines();
         l.add(line);
         if (l.size() > MAX_LINES) {

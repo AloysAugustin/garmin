@@ -292,6 +292,15 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
   screenshots, temporarily hard-code `DriveGuard.property` in a demo build
   and revert it (never commit that).
 
+## Reading logs from a real watch
+
+- The menu's *Debug log* (`TeslaLog`) is kept in app Storage and also printed
+  with `System.println`. On a watch, println output goes to
+  `GARMIN/APPS/LOGS/<prg name>.TXT` **only if that file already exists**:
+  create an empty `TeslaKey-instinct2.TXT` there over USB, run the app,
+  reconnect USB and read it. Crashes are described in
+  `GARMIN/APPS/LOGS/CIQ_LOG.YML`.
+
 ## UI / layout notes (checked in the simulator 2026-10-26)
 
 - `source/ui/Layout.mc` does the screen-shape work: titles go in the strip
