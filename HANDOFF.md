@@ -55,13 +55,20 @@ Device files and fonts are Garmin-licensed: keep them out of git.
 3. **Speed:** ask the owner for a log: is the session of the last command used
    (`total 9.9s, cached session`), and how many handshakes are needed without
    it? Subscribing alone took ~6 s.
-4. **More features (ideas, owner to choose):** VCSEC status screen (lock
+4. **Check that a key paired as *Driver* can drive the car** (*Drive* menu, see
+   "Needs hardware"). **If it can, remove the option to pair as Owner** (owner's
+   request, 2027-01-01): a lost watch should not hold a key with full access.
+   Then *Pair this watch* needs no submenu: drop `PairMenu`, `:pairOwner`,
+   `INTENT_PAIR_OWNER` and `ROLE_OWNER`, and update the tests that use them and
+   the README. If it can't, keep both and say in the README that Drive needs
+   Owner. Until then, both stay.
+5. **More features (ideas, owner to choose):** VCSEC status screen (lock
    state, open closures, asleep; no wake needed) is the cheapest and most
    useful; then infotainment-domain commands (second handshake, car awake):
    climate, honk/flash, charge port/charging, windows, Sentry, HomeLink,
    battery/range via GetState. Walk-up auto-unlock is impossible (Connect IQ
    apps only use BLE while open).
-5. **On-watch benchmark (suggested):** simulator timings don't reflect watch
+6. **On-watch benchmark (suggested):** simulator timings don't reflect watch
    speed, and the test runner doesn't enforce the watchdog. Timing GCM/ECDH on
    the real Instinct 2 would show the margin under its 120,000-instruction
    watchdog. Mostly matters for the AES-GCM setting.
@@ -83,8 +90,10 @@ Not known to have been tried on the car:
   what the car does (opens, unlatches, ignores, returns an error) and the model.
 - **Drive** (keyless driving): enable *Allow keyless driving* and set a *Drive
   PIN* in the settings, pick *Drive*, enter the PIN, and see whether the car
-  can be driven within 2 minutes. Does it work with a Driver-role key or only
-  Owner? Is PIN to Drive still asked for?
+  can be driven within 2 minutes. **Test it with the watch paired as Driver**
+  (check the role in the car under Controls > Locks; if it was paired as Owner,
+  remove the key there first and pair again): the answer decides task 4. Is PIN
+  to Drive still asked for?
 - **Encrypt commands (AES-GCM, beta)**: turn it on, check that *Vehicle* says
   "Encryption on", repeat unlock/lock. "Reply failed verification" would point
   at the GCM reply path. Tesla's documentation says that BLE clients should use
