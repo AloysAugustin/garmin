@@ -43,14 +43,12 @@ fenix7, venu3):
   minutes.
 - **Third log: chunks of replies are lost**, no start of the handshake reply
   (0x32) was ever seen. The profile was also registered twice (fixed).
-  **Next: run *BLE test* next to the car** (about 5 minutes) and read the
-  summary at the end of `GARMIN/APPS/LOGS/TeslaKey-instinct2.TXT`. If variant
-  A (same settings as Lock, silent log) works, the logging itself loses
-  chunks: use `TeslaLog.hold()` for normal commands too. Otherwise switch to
-  the variant that works (`TeslaBleManager.setLink`).
+- **BLE test result: notifications and write without response are the way**
+  (details in AGENTS.md). Handshake and commands now use them; pairing is
+  unchanged. **Next: try *Lock* at the car**, which should take seconds
+  instead of minutes. If it fails, run *BLE test* and read the log.
 - Speed-ups to try once Lock works: cache the session between uses
-  (protocol.md "Caching session state": skips the handshake, about half the
-  time), and writing without response (unknown whether the car accepts it).
+  (protocol.md "Caching session state": skips the handshake).
 - New **Debug log** menu item: last ~80 steps (scan, rssi, connection state,
   tx/rx sizes and protobuf fields, faults, result), kept across restarts.
   No keys or VIN. Ask the owner for a photo of it after a failed try.

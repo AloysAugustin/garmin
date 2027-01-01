@@ -14,8 +14,10 @@ module TeslaLog {
     const MAX_LINES = 80;
     // chunk() lines are saved at most this often.
     const SAVE_INTERVAL_MS = 5000;
-    // Most entries kept in memory between hold() and release().
+    // Most entries kept in memory between hold() and release(). Chunks stop
+    // earlier, so that the steps and the car's answer always fit.
     const MAX_HELD = 150;
+    const MAX_HELD_CHUNKS = 120;
     const STORE = "debugLog";
 
     var gLines = null;
@@ -57,6 +59,9 @@ module TeslaLog {
     // are many, and each save rewrites the whole log to flash while the link
     // is busy, so save only now and then (the next add() does too).
     function chunk(kind, bytes, note) {
+        if (gHeld != null && gHeld.size() >= MAX_HELD_CHUNKS) {
+            return;
+        }
         if (!keep(kind, bytes, note)) {
             append(format([System.getTimer(), kind, bytes, note]));
             if (System.getTimer() - gSavedMs > SAVE_INTERVAL_MS) {
@@ -78,8 +83,11 @@ module TeslaLog {
     // Between hold() and release() entries only go to memory, unformatted: no
     // println, no Storage and no protobuf decoding while the link is busy.
 
+    // (Does nothing if already holding.)
     function hold() {
-        gHeld = [];
+        if (gHeld == null) {
+            gHeld = [];
+        }
     }
 
     // The entries so far: [[time, text or kind, bytes, note], ...].
@@ -94,8 +102,8 @@ module TeslaLog {
         for (var i = 0; i < entries.size(); i++) {
             append(format(entries[i]));
         }
-        if (entries.size() >= MAX_HELD) {
-            append("(log full, later entries lost)");
+        if (entries.size() >= MAX_HELD_CHUNKS) {
+            append("(log full: later chunks are missing)");
         }
         save();
     }

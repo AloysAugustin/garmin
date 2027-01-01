@@ -20,8 +20,10 @@ class FakeBle {
     function setListener(l) {
         listener = l;
     }
-    function setLink(cccd, withResponse) {
-        links.add([cccd, withResponse]);
+    function setLink(cccd, withResponse, gapMs) {
+        links.add([cccd, withResponse, gapMs]);
+    }
+    function dropPartialReply() {
     }
     function connect(name) {
         connects++;
@@ -58,8 +60,8 @@ class FakeSink {
     }
 }
 
-// A very slow link, with the timings seen on a real Instinct 2: ~2.3 s to
-// write a 20-byte chunk, 3.5-5 s between received ones.
+// Whole exchanges with a fake car, including a very slow link (up to 5 s
+// between received chunks, as seen on a real Instinct 2) and lost messages.
 (:test)
 module SlowLinkTests {
 
@@ -214,9 +216,9 @@ module SlowLinkTests {
         return true;
     }
 
-    // A controller that has sent Lock to the fake car, whose handshake reply
-    // took `slowMs` to arrive. Returns [controller, ble, sink].
-    function lockSent(slowMs) {
+    // Like a command, but the fake car has not answered the handshake yet.
+    // Returns [controller, ble, sink].
+    function handshakeSent(intent) {
         var key = new TeslaKey();
         key.setTestIdentity(TeslaCrypto.reverseBytes(hex(CryptoTests.CLIENT_PRIV)),
             CryptoTests.VIN, null);
@@ -225,24 +227,33 @@ module SlowLinkTests {
         var sink = new FakeSink();
         c.setTestBle(ble);
         c.setSink(sink);
-        c.start(TeslaController.INTENT_LOCK);
+        c.start(intent);
         key.setTestIdentity(TeslaCrypto.reverseBytes(hex(CryptoTests.CLIENT_PRIV)),
             CryptoTests.VIN, hex(CryptoTests.ROUTING_ADDR));
         c.onBleReady();
         c.onBleChunkSent();
         c.onBleSent();
+        return [c, ble, sink];
+    }
+
+    // A controller that has sent Lock to the fake car, whose handshake reply
+    // took `slowMs` to arrive. Returns [controller, ble, sink].
+    function lockSent(slowMs) {
+        var s = handshakeSent(TeslaController.INTENT_LOCK);
+        var c = s[0];
+        var ble = s[1];
         c.onBleReplyChunk();
         ble.startedAt = System.getTimer() - slowMs;
         c.onBleMessage(sessionReply(ble.sent[0]));
         Test.assertEqualMessage(ble.sent.size(), 2, "no command after the handshake");
-        return [c, ble, sink];
+        return s;
     }
 
     function assertNear(got, want, what) {
         Test.assertMessage(got >= want && got <= want + 1, what + ": " + got + ", want " + want);
     }
 
-    // The command must still be valid when its last chunk reaches the car.
+    // The car's clock is right even if its answer took 40 s to arrive.
     (:test)
     function testSlowLock(logger) {
         var s = lockSent(40000);
@@ -281,10 +292,95 @@ module SlowLinkTests {
         s[0].onReplyTimeout();
         Test.assertEqual(s[2].ok, false);
         Test.assertMessage(s[2].msg.find("while sending") != null, s[2].msg);
+        // Silence after a command: reported, never sent again.
         s = lockSent(0);
         s[0].onBleSent();
         s[0].onReplyTimeout();
+        Test.assertEqualMessage(s[1].sent.size(), 2, "command sent again");
         Test.assertMessage(s[2].msg.find("may have worked") != null, s[2].msg);
+        return true;
+    }
+
+    // No answer to the handshake: asked again three times, then given up.
+    (:test)
+    function testHandshakeRetries(logger) {
+        var s = handshakeSent(TeslaController.INTENT_LOCK);
+        for (var i = 2; i <= 4; i++) {
+            s[0].onReplyTimeout();
+            Test.assertEqual(s[1].sent.size(), i);
+            Test.assert(Pb.decode(s[1].sent[i - 1]).hasKey(14)); // session_info_request
+            Test.assert(s[2].ok == null);
+            s[0].onBleSent();
+        }
+        s[0].onReplyTimeout();
+        Test.assertEqualMessage(s[1].sent.size(), 4, "more than three retries");
+        Test.assertEqual(s[2].ok, false);
+        return true;
+    }
+
+    // The car answers the first handshake after we have sent a second one, and
+    // then the second one too.
+    (:test)
+    function testLateHandshakeReply(logger) {
+        var s = handshakeSent(TeslaController.INTENT_LOCK);
+        s[0].onReplyTimeout();
+        s[0].onBleSent();
+        s[1].startedAt = System.getTimer();
+        s[0].onBleMessage(sessionReply(s[1].sent[0]));
+        Test.assertEqualMessage(s[1].sent.size(), 3, "late reply not accepted");
+        assertNear(expiresAt(s[1].sent[2]), CLOCK + TeslaKey.COMMAND_TTL, "expiry");
+        s[0].onBleSent();
+        s[0].onBleMessage(sessionReply(s[1].sent[1]));
+        Test.assertMessage(s[2].ok == null, "second session info ended the wait");
+        Test.assertEqual(s[1].sent.size(), 3);
+        s[0].onBleMessage(reply(Pb.fieldBytes(10, []b)));
+        Test.assertEqual(s[2].msg, "Lock OK");
+
+        // Session info for a request we never made is not accepted.
+        s = handshakeSent(TeslaController.INTENT_LOCK);
+        s[0].onBleMessage(sessionReply(TeslaProto.handshakeRequest(2, hex(CryptoTests.CLIENT_PUB),
+            hex(CryptoTests.ROUTING_ADDR), hex(CryptoTests.REQUEST_UUID))));
+        Test.assertEqual(s[1].sent.size(), 1);
+        Test.assertEqual(s[2].ok, false);
+        return true;
+    }
+
+    // Commands use notifications without write response; the add-key request
+    // keeps the settings it is known to work with.
+    (:test)
+    function testLinkSettings(logger) {
+        var s = handshakeSent(TeslaController.INTENT_LOCK);
+        Test.assertEqual(s[1].links[0].toString(), [0x01, false, 0].toString());
+        s[0].cancel();
+        s = handshakeSent(TeslaController.INTENT_PAIR_OWNER);
+        Test.assertEqual(s[1].links[0].toString(), [0x02, true, 0].toString());
+        Test.assertEqual(s[2].ok, true);
+        return true;
+    }
+
+    // A whole Lock is in the log, up to the car's answer and the result, but
+    // written only after the exchange.
+    (:test)
+    function testWholeLockIsLogged(logger) {
+        TeslaLog.clear();
+        var s = lockSent(0);
+        s[0].onBleSent();
+        for (var i = 0; i < 200; i++) {
+            TeslaLog.chunk("rx", [0x00, 0x1f, 0x1a]b, null); // a flood of chatter
+        }
+        Test.assertEqualMessage(TeslaLog.lines().size(), 1, "written during the exchange");
+        s[0].onBleMessage(reply(Pb.fieldBytes(10,
+            Pb.fieldBytes(46, Pb.fieldVarint(1, TeslaController.GENERIC_CLOSURES_OPEN)))));
+        s[0].flushLog();
+        Test.assertEqual(TeslaLog.held().size(), 0);
+        var l = TeslaLog.lines();
+        var all = "";
+        for (var i = l.size() - 5; i < l.size(); i++) {
+            all += l[i] + "\n";
+        }
+        Test.assertMessage(all.find("answer [46] error 2") != null, all);
+        Test.assertMessage(all.find("failed: A door or trunk is open.") != null, all);
+        TeslaLog.clear();
         return true;
     }
 }

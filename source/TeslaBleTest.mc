@@ -7,16 +7,17 @@ using Toybox.Lang;
 // connection. While a variant runs it logs to memory only and leaves the
 // screen alone, so that neither can be what loses chunks; everything is
 // written out between variants, and a summary line per variant at the end.
+// Stops at the first variant whose session info verifies.
 //
 // Borrows the controller's TeslaBleManager and receives its callbacks.
 class TeslaBleTest {
 
-    // [name, CCCD value, write with response]
+    // [name, CCCD value, ms between chunks], all write without response. A-D
+    // (write with response, or indications alone) are settled, see AGENTS.md.
     const VARIANTS = [
-        ["A cccd 2, write with response", 0x02, true],
-        ["B cccd 1, write with response", 0x01, true],
-        ["C cccd 3, write with response", 0x03, true],
-        ["D cccd 2, write without response", 0x02, false]
+        ["E cccd 1, no gap", 0x01, 0],
+        ["F cccd 1, 100 ms gaps", 0x01, 100],
+        ["G cccd 3, no gap", 0x03, 0]
     ];
 
     // (Until the handshake is sent TeslaBleManager has its own timeouts. No
@@ -26,6 +27,7 @@ class TeslaBleTest {
     const LISTEN_MS = 45000;
     // Between variants: lets the car advertise again.
     const PAUSE_MS = 3000;
+    const VERIFIED = "SESSION VERIFIED";
 
     hidden var mKey;
     hidden var mController;
@@ -59,6 +61,7 @@ class TeslaBleTest {
             }
             return;
         }
+        mController.flushLog();
         mBle.setListener(self);
         startVariant();
     }
@@ -79,7 +82,7 @@ class TeslaBleTest {
         var v = VARIANTS[mVariant];
         if (mSink != null) {
             mSink.onStatus("Test " + (mVariant + 1) + " of " + VARIANTS.size()
-                + ". Stay by the car, 1-2 min each.");
+                + ". Stay by the car, about 1 min each.");
         }
         mSentMs = null;
         mTxStartMs = null;
@@ -89,7 +92,7 @@ class TeslaBleTest {
         TeslaLog.begin("BLE test " + v[0]);
         TeslaLog.hold();
         mActive = true;
-        mBle.setLink(v[1], v[2]);
+        mBle.setLink(v[1], false, v[2]);
         mBle.connect(mKey.localName());
     }
 
@@ -114,7 +117,7 @@ class TeslaBleTest {
         }
         writeOut();
         mVariant++;
-        if (mVariant < VARIANTS.size()) {
+        if (mVariant < VARIANTS.size() && !VERIFIED.equals(mOutcome)) {
             startVariant();
         } else {
             finish();
@@ -165,7 +168,6 @@ class TeslaBleTest {
     }
 
     hidden function finish() {
-        mBle.setLink(TeslaBleManager.CCCD_INDICATE, true);
         mBle.setListener(mController);
         mKey.resetSessions();
         TeslaLog.begin("BLE test summary");
@@ -223,7 +225,7 @@ class TeslaBleTest {
                 return;
             }
             var status = mKey.applySessionInfo(TeslaProto.DOMAIN_VEHICLE_SECURITY, routable);
-            endVariant(status == TeslaKey.SESSION_OK ? "SESSION VERIFIED"
+            endVariant(status == TeslaKey.SESSION_OK ? VERIFIED
                 : (status == TeslaKey.SESSION_NOT_PAIRED ? "key not on car" : "session info invalid"));
         } catch (e) {
             TeslaLog.add("error in reply: " + e.getErrorMessage());

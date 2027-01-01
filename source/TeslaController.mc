@@ -58,12 +58,19 @@ class TeslaController {
     const GENERIC_NOT_ALLOWED_OVER_TRANSPORT = 7;
 
     // How long to wait for a reply once our message is fully written, and again
-    // after each chunk of it: on an Instinct 2 a handshake answer (~9 chunks,
-    // 3.5-5 s apart) takes 30-45 s.
+    // after each chunk of it: chunks were seen up to 5 s apart.
     const REPLY_TIMEOUT_MS = 40000;
+    // Messages are written without response, so one can get lost. If no part of
+    // an answer to the handshake comes within this time, ask again, at most
+    // MAX_HANDSHAKE_RETRIES times. Commands are never repeated on silence: the
+    // car may have acted on them.
+    const HANDSHAKE_SILENCE_MS = 10000;
+    const MAX_HANDSHAKE_RETRIES = 3;
+    // When to write out the log after the end, see result().
+    const LOG_DELAY_MS = 500;
     // Limit for the whole wait, counted from the end of the write.
     const REPLY_CAP_MS = 120000;
-    // Longest wait for one chunk to be written (normally ~2.3 s).
+    // Longest wait for one chunk to be written (with response: ~2.3 s).
     const WRITE_STALL_MS = 30000;
     // After VCSEC says it is waiting for the NFC card tap, give the user time
     // to tap the card and confirm on the touchscreen.
@@ -82,10 +89,12 @@ class TeslaController {
     hidden var mAttempts;
     hidden var mTtl;        // validity of the commands we sign, in seconds
     hidden var mSentMs;     // when our last message was fully written, or null
+    hidden var mHandshakes; // repeats of the handshake on this connection
     hidden var mPairWaiting;
     hidden var mRejectedReply; // an encrypted reply failed verification
     hidden var mReplyTimer;
     hidden var mRetryTimer;
+    hidden var mLogTimer;
 
     function initialize(key) {
         mKey = key;
@@ -93,6 +102,7 @@ class TeslaController {
         mState = STATE_IDLE;
         mTtl = TeslaKey.COMMAND_TTL;
         mSentMs = null;
+        mHandshakes = 0;
         mAttempts = 0;
         mPairWaiting = false;
         mRejectedReply = false;
@@ -127,6 +137,7 @@ class TeslaController {
             return;
         }
         mIntent = intent;
+        flushLog();
         TeslaLog.begin(intentName() + (mKey.encrypts() ? " (GCM)" : ""));
         mDomain = TeslaProto.DOMAIN_VEHICLE_SECURITY;
         mTtl = TeslaKey.COMMAND_TTL;
@@ -137,6 +148,12 @@ class TeslaController {
         mKey.resetSessions();
         mKey.newRoutingAddress();
         report("Searching for vehicle...");
+        if (isPairing()) {
+            // The add-key request is known to work exactly like this.
+            mBle.setLink(TeslaBleManager.CCCD_INDICATE, true, 0);
+        } else {
+            mBle.setLink(TeslaBleManager.CCCD_NOTIFY, false, 0);
+        }
         mBle.connect(mKey.localName());
     }
 
@@ -145,6 +162,7 @@ class TeslaController {
         clearRetryTimer();
         mBle.disconnect();
         mState = STATE_IDLE;
+        flushLog();
     }
 
     // --- Intent helpers -----------------------------------------------------
@@ -196,13 +214,17 @@ class TeslaController {
         if (mIntent == INTENT_DOOR_FRONT_PASSENGER) { return "Front passenger door"; }
         if (mIntent == INTENT_DOOR_REAR_DRIVER) { return "Rear driver door"; }
         if (mIntent == INTENT_DOOR_REAR_PASSENGER) { return "Rear passenger door"; }
+        if (isPairing()) { return "Pair"; }
         return "Command";
     }
 
     // --- BLE listener callbacks --------------------------------------------
 
     function onBleReady() {
-        // Notifications enabled; begin the protocol exchange.
+        // Subscribed; begin the protocol exchange. From here to the end the log
+        // stays in memory: writing it while chunks arrive could lose some.
+        TeslaLog.hold();
+        mHandshakes = 0;
         if (isPairing()) {
             report("Tap your key card on the console, then confirm on screen.");
             var role = (mIntent == INTENT_PAIR_OWNER)
@@ -210,8 +232,13 @@ class TeslaController {
             transmit(mKey.buildAddKey(role), STATE_WAIT_PAIR);
         } else {
             report("Authenticating...");
-            transmit(mKey.buildHandshake(mDomain), STATE_WAIT_SESSION);
+            sendHandshake();
         }
+    }
+
+    hidden function sendHandshake() {
+        mBle.dropPartialReply();
+        transmit(mKey.buildHandshake(mDomain), STATE_WAIT_SESSION);
     }
 
     // Send a message and wait for its reply in `state`. Until it is written
@@ -431,6 +458,9 @@ class TeslaController {
         }
 
         var vc = TeslaProto.parseFromVcsec(routable[:payload]);
+        TeslaLog.add("answer " + TeslaLog.fields(routable[:payload])
+            + (vc.hasKey(:opStatus) ? " status " + vc[:opStatus] : "")
+            + (vc.hasKey(:nominalError) ? " error " + vc[:nominalError] : ""));
         if (vc.hasKey(:nominalError)) {
             result(false, nominalMessage(vc[:nominalError]));
             return;
@@ -488,7 +518,7 @@ class TeslaController {
     function onRetryTimer() {
         mRetryTimer = null;
         if (mState == STATE_WAIT_SESSION) {
-            transmit(mKey.buildHandshake(mDomain), STATE_WAIT_SESSION);
+            sendHandshake();
         } else if (mState == STATE_WAIT_RESULT) {
             sendCommand();
         }
@@ -551,6 +581,8 @@ class TeslaController {
         mSentMs = System.getTimer();
         if (mState == STATE_WAIT_PAIR) {
             result(true, "Request sent. Tap your key card on the console, then confirm on the car screen.");
+        } else if (mState == STATE_WAIT_SESSION) {
+            armReplyTimerFor(HANDSHAKE_SILENCE_MS);
         } else if (isWaiting()) {
             armReplyTimerFor(replyWaitMs(0));
         }
@@ -641,6 +673,10 @@ class TeslaController {
         } else if (mSentMs == null) {
             // Not fully written, so the car cannot have acted on it.
             result(false, "Bluetooth stalled while sending. Get closer and try again.");
+        } else if (mState == STATE_WAIT_SESSION && mHandshakes < MAX_HANDSHAKE_RETRIES) {
+            mHandshakes++;
+            TeslaLog.add("no answer, handshake again (" + mHandshakes + ")");
+            sendHandshake();
         } else if (mState == STATE_WAIT_RESULT) {
             // The car may have acted even though no reply arrived.
             if (mRejectedReply) {
@@ -653,6 +689,21 @@ class TeslaController {
         }
     }
 
+    // Write out the log of the last attempt, if that is still to be done.
+    function flushLog() {
+        stopLogTimer();
+        if (TeslaLog.gHeld != null) {
+            TeslaLog.release();
+        }
+    }
+
+    hidden function stopLogTimer() {
+        if (mLogTimer != null) {
+            mLogTimer.stop();
+            mLogTimer = null;
+        }
+    }
+
     hidden function report(msg) {
         if (mSink != null) {
             mSink.onStatus(msg);
@@ -662,11 +713,15 @@ class TeslaController {
     hidden function result(ok, msg) {
         TeslaLog.add("rx chunks " + mBle.rxChunks());
         TeslaLog.add((ok ? "done: " : "failed: ") + msg);
-        TeslaLog.save();
         clearReplyTimer();
         clearRetryTimer();
         mBle.disconnect();
         mState = STATE_IDLE;
+        // Write the log a little later: it takes a while, and the result
+        // should be on the screen first.
+        stopLogTimer();
+        mLogTimer = new Timer.Timer();
+        mLogTimer.start(method(:flushLog), LOG_DELAY_MS, false);
         if (mSink != null) {
             mSink.onResult(ok, msg);
         }

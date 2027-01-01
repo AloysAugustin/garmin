@@ -256,7 +256,7 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
 - `minApiLevel` is **3.1.0** (was 3.3.0 for no recorded reason): that adds
   vívoactive 3 Music/LTE, FR 645 Music and D2 Air, whose last firmware is
   API 3.1–3.2 but has every API used. Tests pass on vívoactive 3 Music.
-- Unit tests: 45 (incl. `SlowLinkTests`, `BleTestTests`) pass on instinct2
+- Unit tests: 51 (incl. `SlowLinkTests`, `BleTestTests`) pass on instinct2
   (2027-01-01);
   34 on instinct2, fenix7 and venu3; 32 (incl. beacon `AdvTests`, SDK 9.3.1) pass on instinct2,
   fenix7 and venu3; 29 (incl. Drive) on instinct2, venu3 and vivoactive3m;
@@ -294,25 +294,41 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
   screenshots, temporarily hard-code `DriveGuard.property` in a demo build
   and revert it (never commit that).
 
-## The real BLE link is very slow (Instinct 2 log, 2027-01-01)
+## The real BLE link (Instinct 2 at the car, 2027-01-01)
 
-- Subscribing took 6 s, writing 2.3 s per 20-byte chunk (112-byte handshake:
-  13.6 s), and received chunks came 3.5-5 s apart. So a handshake reply
-  (156 B, 8 chunks) takes ~30-40 s and a signed command (180 B, 10 chunks)
-  ~23 s to write. Never assume 1 s per chunk.
-- `TeslaFramer` keeps a partial message for 30 s without a chunk (it was 3 s,
-  which threw away the start of every reply). `TeslaController` starts the
-  reply timer when the write is finished, restarts it for each chunk of a
-  reply to us (first payload byte 0x32; the car's own 31-byte messages start
-  with 0x1a), 120 s at most; a write may stall for 30 s.
-- Commands are valid 60 s (`COMMAND_TTL`), 30 s after a
+What works, and why the app differs from Tesla's client (which uses
+indications and write with response):
+
+- **Subscribe with CCCD 0x0001 (notifications).** With 0x0001 (and 0x0003) all
+  32 chunks arrived and every message was complete. With 0x0002 (indications)
+  chunks are lost and repeated.
+- **Write without response.** The 112-byte handshake takes 0.1 s. With
+  response it takes 14-16 s (~2.3 s per 20-byte chunk) and the car never
+  answered it on any CCCD value. (Possibly it gives up on a message whose
+  chunks are too far apart: Tesla's client uses a 1 s limit. Not verified.)
+- **Except the add-key request**: CCCD 0x0002, write with response. Pairing
+  worked that way, so it is left alone (`TeslaController.start`).
+- Not seen yet: a verified session or a command with the new settings.
+- `TeslaBleManager.setLink(cccd, withResponse, gapMs)` sets this per
+  connection. Subscribing takes ~6 s; received chunks were up to 5 s apart
+  with indications.
+- A write without response can get lost: if no part of a reply (first payload
+  byte 0x32) comes within 10 s, the handshake is sent again, 3 times at most.
+  Answers to the earlier ones are still accepted (`TeslaKey.verifyInfo`).
+  **Commands are never repeated on silence.**
+- The reply timer starts when the write is finished and restarts for each
+  chunk of a reply to us (40 s, 120 s in all). The car's own 31-byte messages
+  start with 0x1a. `TeslaFramer` keeps a partial message for 30 s.
+- Commands are valid 30 s (`COMMAND_TTL`), 15 s after a
   TIME_TO_LIVE_TOO_LONG fault. The car's clock is dated from the first chunk
   of the session info, up to 60 s back.
-- **Received chunks get lost** (second log): tails without a head, two heads
-  in a row, and nothing after 33 s on a live connection. Cause unknown. The
-  menu's **BLE test** (`TeslaBleTest`) compares four ways to subscribe/write,
-  handshake only, and logs to memory while the link is busy
-  (`TeslaLog.hold()`/`release()`) in case println/Storage is what loses them.
+- From the subscription to the end of an attempt the log stays in memory
+  (`TeslaLog.hold()`/`release()`): the clean results above were measured that
+  way, and println/Storage in between could cost chunks. So a crash in that
+  phase loses those lines; `CIQ_LOG.YML` still has the stack.
+- The menu's **BLE test** (`TeslaBleTest`) does only the handshake, with E)
+  CCCD 1, F) CCCD 1 and 100 ms between chunks, G) CCCD 3, all without
+  response, and stops at the first "SESSION VERIFIED".
 - **At most 3 timers can run at once** on instinct2 (measured in the
   simulator; a 4th is a fatal "Too Many Timers Error"). The app uses at most
   2; count them before adding one.
@@ -330,6 +346,8 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
   reconnect USB and read it. Crashes are described in
   `GARMIN/APPS/LOGS/CIQ_LOG.YML`. The owner reads logs over USB; the
   on-watch log screen is slow.
+- An attempt's lines appear about half a second after it ends. `answer [46]
+  error 2` is the car's decoded reply to a command.
 - Lines: `w 20B 006e32 2310ms, 4 left` (a chunk written, first 3 bytes), `rx 20B 009c32` (a chunk
   received: size, first 3 bytes), `msg 156B [6,7,13,15]` (a complete message),
   `rx reset, lost 20B: reason`.

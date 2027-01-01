@@ -16,11 +16,11 @@ class TeslaKey {
     const STORE_VIN = "vin";
 
     // How far in the future (vehicle seconds) a command is valid.
-    // On an Instinct 2 a command takes ~25-30 s just to write (~2.3 s per
-    // 20-byte chunk), and it has to be valid when the last chunk arrives.
-    const COMMAND_TTL = 60;
+    const COMMAND_TTL = 30;
     // Used instead if the car answers TIME_TO_LIVE_TOO_LONG.
-    const COMMAND_TTL_SHORT = 30;
+    const COMMAND_TTL_SHORT = 15;
+    // Requests per session whose replies are still recognised.
+    const MAX_CHALLENGES = 6;
     // Longest time a reply may have taken to arrive, see backdateClock().
     const MAX_BACKDATE_MS = 60000;
 
@@ -38,7 +38,8 @@ class TeslaKey {
 
     // Per-domain session state, keyed by domain Number.
     //   { :key, :vehiclePub, :epoch, :counter, :clockTime, :timerMs, :verified,
-    //     :challenge (uuid of the last request, used to verify session info),
+    //     :challenges (uuids of the last requests, newest last, one of which a
+    //     session info reply must be signed for),
     //     :requestHash (binds encrypted replies to the last command),
     //     :replyCounters (counters of replies accepted for that command) }
     hidden var mSessions;
@@ -200,20 +201,45 @@ class TeslaKey {
     // the challenge the vehicle binds into its session-info HMAC.
     function buildHandshake(domain) {
         var uuid = Cryptography.randomBytes(16);
-        mSessions[domain] = {
-            :challenge => uuid,
-            :verified => false
-        };
+        // A repeated handshake keeps the earlier uuids: the car may still be
+        // answering the previous one.
+        var sess = mSessions[domain];
+        if (sess == null || sess[:verified]) {
+            sess = { :challenges => [], :verified => false };
+            mSessions[domain] = sess;
+        }
+        addChallenge(sess, uuid);
         return TeslaProto.handshakeRequest(domain, mPub, mRoutingAddr, uuid);
     }
 
-    // The challenge a session-info reply was tagged with: the request_uuid the
-    // vehicle echoed if any (VCSEC usually omits it), else the uuid we sent.
-    hidden function replyChallenge(sess, routable) {
-        if (routable.hasKey(:requestUuid) && routable[:requestUuid].size() > 0) {
-            return routable[:requestUuid];
+    hidden function addChallenge(sess, uuid) {
+        if (!sess.hasKey(:challenges)) {
+            sess[:challenges] = [];
         }
-        return sess[:challenge];
+        var list = sess[:challenges];
+        list.add(uuid);
+        if (list.size() > MAX_CHALLENGES) {
+            sess[:challenges] = list.slice(1, null);
+        }
+    }
+
+    // True if the session info in a reply is signed for one of our recent
+    // requests. VCSEC usually doesn't say which one; if it echoes a
+    // request_uuid, only that one counts.
+    hidden function verifyInfo(key, sess, routable) {
+        var echoed = routable.hasKey(:requestUuid) && routable[:requestUuid].size() > 0
+            ? routable[:requestUuid] : null;
+        var list = sess.hasKey(:challenges) ? sess[:challenges] : [];
+        for (var i = list.size() - 1; i >= 0; i--) {
+            if (echoed != null && !TeslaCrypto.constantTimeEquals(echoed, list[i])) {
+                continue;
+            }
+            if (TeslaCrypto.verifySessionInfo(key, vinBytes(), list[i],
+                    routable[:sessionInfo], routable[:sessionInfoTag])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Consume a handshake response (parsed RoutableMessage dict). Derives the
@@ -243,8 +269,7 @@ class TeslaKey {
         if (!routable.hasKey(:sessionInfoTag)) {
             return SESSION_INVALID;
         }
-        if (!TeslaCrypto.verifySessionInfo(key, vinBytes(), replyChallenge(sess, routable),
-                encoded, routable[:sessionInfoTag])) {
+        if (!verifyInfo(key, sess, routable)) {
             return SESSION_INVALID;
         }
 
@@ -256,7 +281,7 @@ class TeslaKey {
             :clockTime => info[:clockTime],
             :timerMs => System.getTimer(),
             :verified => true,
-            :challenge => sess[:challenge]
+            :challenges => sess[:challenges]
         };
         return SESSION_OK;
     }
@@ -273,8 +298,7 @@ class TeslaKey {
         }
         var sess = mSessions[domain];
         var encoded = routable[:sessionInfo];
-        if (!TeslaCrypto.verifySessionInfo(sess[:key], vinBytes(), replyChallenge(sess, routable),
-                encoded, routable[:sessionInfoTag])) {
+        if (!verifyInfo(sess[:key], sess, routable)) {
             return false;
         }
         var info = TeslaProto.parseSessionInfo(encoded);
@@ -321,7 +345,7 @@ class TeslaKey {
         var expiresAt = vehicleClockNow(sess) + ttl;
 
         var uuid = Cryptography.randomBytes(16);
-        sess[:challenge] = uuid;
+        addChallenge(sess, uuid);
         sess[:replyCounters] = [];
 
         if (mEncrypt) {

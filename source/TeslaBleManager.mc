@@ -6,7 +6,7 @@ using Toybox.Lang;
 // Low-level BLE transport for talking to a Tesla vehicle.
 //
 // The watch is the BLE central. It scans for the vehicle's advertisement (see
-// TeslaAdv), connects, enables indications on the "from vehicle" characteristic, then exchanges length-prefixed protocol messages on
+// TeslaAdv), connects, enables notifications on the "from vehicle" characteristic, then exchanges length-prefixed protocol messages on
 // the "to/from vehicle" characteristics.
 //
 // Connect IQ processes one GATT operation at a time, so writes are queued and
@@ -41,6 +41,8 @@ class TeslaBleManager extends Ble.BleDelegate {
     hidden var mListener;          // object receiving high-level callbacks
     hidden var mCccd;              // value written to subscribe, see setLink
     hidden var mWriteType;
+    hidden var mWriteGapMs;        // pause between two chunks, 0 for none
+    hidden var mGapTimer;
     hidden var mTargetName;        // expected advertisement local name
     hidden var mServiceUuid;
     hidden var mToUuid;
@@ -75,7 +77,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     function initialize(listener) {
         BleDelegate.initialize();
         mListener = listener;
-        setLink(CCCD_INDICATE, true);
+        setLink(CCCD_NOTIFY, false, 0);
         mWriteQueue = [];
         mWriting = false;
         mFramer = new TeslaFramer();
@@ -99,10 +101,13 @@ class TeslaBleManager extends Ble.BleDelegate {
         mListener = listener;
     }
 
-    // How the next connections subscribe and write.
-    function setLink(cccd, withResponse) {
+    // How the next connections subscribe and write. On a real Instinct 2
+    // notifications without write response work; indications lose chunks and
+    // write with response takes ~2.3 s per chunk (see AGENTS.md).
+    function setLink(cccd, withResponse, gapMs) {
         mCccd = cccd;
         mWriteType = withResponse ? Ble.WRITE_TYPE_WITH_RESPONSE : Ble.WRITE_TYPE_DEFAULT;
+        mWriteGapMs = gapMs;
     }
 
     // Must be called once, early, with BLE available. Registers the GATT
@@ -411,6 +416,7 @@ class TeslaBleManager extends Ble.BleDelegate {
     }
 
     hidden function dropDevice() {
+        stopGapTimer();
         mWriteChar = null;
         mConnected = false;
         if (mDevice != null) {
@@ -460,7 +466,8 @@ class TeslaBleManager extends Ble.BleDelegate {
             mListener.onBleError("CCCD not found");
             return;
         }
-        // Normally CCCD_INDICATE, which is what Tesla's client subscribes to.
+        // Normally CCCD_NOTIFY. Tesla's client uses indications, but on an
+        // Instinct 2 those lose and repeat chunks.
         // Descriptor.requestWrite takes ONE argument (unlike
         // Characteristic.requestWrite): passing an options dictionary crashed
         // a real Instinct 2 with "Too Many Arguments". The simulator has no
@@ -516,7 +523,34 @@ class TeslaBleManager extends Ble.BleDelegate {
             return;
         }
         mListener.onBleChunkSent();
-        writeNext();
+        if (mWriteGapMs > 0) {
+            stopGapTimer();
+            mGapTimer = new Timer.Timer();
+            mGapTimer.start(method(:onWriteGap), mWriteGapMs, false);
+        } else {
+            writeNext();
+        }
+    }
+
+    function onWriteGap() {
+        stopGapTimer();
+        if (mDevice != null && mWriting) {
+            writeNext();
+        }
+    }
+
+    hidden function stopGapTimer() {
+        if (mGapTimer != null) {
+            mGapTimer.stop();
+            mGapTimer = null;
+        }
+    }
+
+    // Forget an unfinished reply, before asking for a new one.
+    function dropPartialReply() {
+        if (mFramer.replyInProgress()) {
+            mFramer.reset("asking again");
+        }
     }
 
     function onCharacteristicChanged(characteristic, value) {
