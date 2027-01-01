@@ -44,9 +44,11 @@ module TeslaCrypto {
     const FLAG_ENCRYPT_RESPONSE_MASK = 2;
 
     const SESSION_TAG_SIZE = 32;
-    // Least part of it that authenticates a cut-off reply (64 bits: a forger
-    // gets one guess per reply, online).
-    const MIN_TAG_BYTES = 8;
+    // Least part of it that authenticates a cut-off reply. 6 chunks of a reply
+    // hold 9 bytes of it if the car's counter is 0, 7 up to 127 and 6 up to
+    // 16383 (see AGENTS.md). 48 bits are enough here: they can't be tried
+    // offline, only by sending the watch replies while a command is running.
+    const MIN_TAG_BYTES = 6;
 
     const SHARED_KEY_SIZE = 16; // K is a 128-bit key (first 16 bytes of SHA1).
 

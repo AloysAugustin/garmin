@@ -27,6 +27,9 @@ class FakeBle {
     }
     function handOverPartialReply() {
     }
+    function partialReply() {
+        return null;
+    }
     function connect(name) {
         connects++;
     }
@@ -98,11 +101,20 @@ module SlowLinkTests {
     // fields, order and sizes as the real car's (175 bytes for a 16-byte
     // address): address, source, session info, tag, request uuid.
     function sessionReply(handshake) {
+        return sessionReplyWith(handshake, 7);
+    }
+
+    // As long as the real car's replies: 160 bytes with a 1-byte address and
+    // counter 0, which protobuf leaves out, and 162 from 1 to 127.
+    function sessionReplyWith(handshake, counter) {
         var info = []b;
-        info.addAll(Pb.fieldVarint(1, 7));
+        if (counter != 0) {
+            info.addAll(Pb.fieldVarint(1, counter));
+        }
         info.addAll(Pb.fieldBytes(2, hex(CryptoTests.VEHICLE_PUB)));
         info.addAll(Pb.fieldBytes(3, hex(CryptoTests.EPOCH)));
         info.addAll(Pb.fieldFixed32(4, CLOCK));
+        info.addAll(Pb.fieldVarint(6, 1)); // handle: 2 bytes, as at the car
         var request = Pb.decode(handshake);
         var uuid = Pb.firstBytes(request, 51);
         var signed = TeslaCrypto.sessionInfoMetadata(TeslaCrypto.strBytes(CryptoTests.VIN), uuid);
@@ -320,11 +332,11 @@ module SlowLinkTests {
         return true;
     }
 
-    // No answer to the handshake: asked again three times, then given up.
+    // No answer to the handshake: asked six times, then given up.
     (:test)
     function testHandshakeRetries(logger) {
         var s = handshakeSent(TeslaController.INTENT_LOCK);
-        for (var i = 2; i <= 4; i++) {
+        for (var i = 2; i <= 6; i++) {
             s[0].onReplyTimeout();
             Test.assertEqual(s[1].sent.size(), i);
             Test.assert(Pb.decode(s[1].sent[i - 1]).hasKey(14)); // session_info_request
@@ -332,7 +344,7 @@ module SlowLinkTests {
             s[0].onBleSent();
         }
         s[0].onReplyTimeout();
-        Test.assertEqualMessage(s[1].sent.size(), 4, "more than three retries");
+        Test.assertEqualMessage(s[1].sent.size(), 6, "more than six handshakes");
         Test.assertEqual(s[2].ok, false);
         return true;
     }

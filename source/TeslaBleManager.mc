@@ -559,6 +559,25 @@ class TeslaBleManager extends Ble.BleDelegate {
         }
     }
 
+    // What has arrived so far of a reply to us that is not complete, or null.
+    function partialReply() {
+        var partial = mFramer.peekPartial();
+        return partial == null ? null : partial[0];
+    }
+
+    // Like handOverPartialReply, but the rest may still come.
+    function checkPartialReply() {
+        var partial = mFramer.peekPartial();
+        if (partial != null && mDevice != null) {
+            deliver(partial);
+        }
+    }
+
+    // checkPartialReply was enough: ignore the rest.
+    function dropPartialReply() {
+        mFramer.takePartial();
+    }
+
     hidden function deliver(entry) {
         mLastMsgStartMs = entry[1];
         if (entry[2]) {

@@ -22,6 +22,7 @@ class TeslaFramer {
     hidden var mStartMs;    // when the first chunk of the buffered message came
     hidden var mLastMs;     // when the last chunk came
     hidden var mAddress;    // our routing address, may be empty
+    hidden var mSkip;       // bytes still missing from a reply already taken
 
     function initialize() {
         mAddress = []b;
@@ -37,6 +38,7 @@ class TeslaFramer {
         mBuffer = []b;
         mStartMs = null;
         mLastMs = null;
+        mSkip = 0;
     }
 
     // Drop whatever is buffered, e.g. on a new connection.
@@ -51,6 +53,13 @@ class TeslaFramer {
     // completes or cuts off: [[message, time of its first chunk, truncated]].
     function push(chunk, now) {
         var done = [];
+        if (mSkip > 0) {
+            if (!startsMessage(chunk) && chunk.size() <= mSkip) {
+                mSkip -= chunk.size(); // late, we went on without it
+                return done;
+            }
+            mSkip = 0;
+        }
         if (mBuffer.size() > 0) {
             var cut = null;
             if (startsMessage(chunk)) {
@@ -88,14 +97,21 @@ class TeslaFramer {
         return done;
     }
 
-    // Take the unfinished reply to us out of the buffer, as push() returns it,
-    // or null if there is none.
+    // The unfinished reply to us, as push() returns it, or null if there is
+    // none. It stays in the buffer and can still be completed.
+    function peekPartial() {
+        return replyInProgress() ? [mBuffer.slice(2, null), mStartMs, true] : null;
+    }
+
+    // The same, but take it out of the buffer. If the rest of it still comes,
+    // it is ignored.
     function takePartial() {
-        if (!replyInProgress()) {
-            return null;
+        var partial = peekPartial();
+        if (partial != null) {
+            var missing = 2 + (((mBuffer[0] & 0xff) << 8) | (mBuffer[1] & 0xff)) - mBuffer.size();
+            clear();
+            mSkip = missing;
         }
-        var partial = [mBuffer.slice(2, null), mStartMs, true];
-        clear();
         return partial;
     }
 

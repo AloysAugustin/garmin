@@ -65,8 +65,12 @@ class TeslaController {
     // MAX_HANDSHAKE_RETRIES times. Commands are never repeated on silence: the
     // car may have acted on them.
     const HANDSHAKE_SILENCE_MS = 10000;
-    const MAX_HANDSHAKE_RETRIES = 3;
-    const INCOMPLETE = "Incomplete reply. Get closer and try again.";
+    // Only 5 of 13 replies logged at the car were long enough, so ask often.
+    const MAX_HANDSHAKE_RETRIES = 5;
+    // Once enough of the handshake reply is there to verify it, wait only this
+    // long for another chunk.
+    const SETTLE_MS = 1500;
+    const INCOMPLETE = "Incomplete reply. Try again.";
     // When to write out the log after the end, see result().
     const LOG_DELAY_MS = 500;
     // Limit for the whole wait, counted from the end of the write.
@@ -99,6 +103,8 @@ class TeslaController {
     hidden var mPairWaiting;
     hidden var mRejectedReply; // an encrypted reply failed verification
     hidden var mReplyTimer;
+    hidden var mSettling = false; // mReplyTimer runs for SETTLE_MS
+    hidden var mChecking = false; // trying an unfinished handshake reply
     hidden var mRetryTimer;
     hidden var mLogTimer;
 
@@ -410,7 +416,9 @@ class TeslaController {
             : (status == TeslaKey.SESSION_NOT_PAIRED ? "key not on car" : "invalid"))
             + (truncated ? describeCut(routable) : ""));
         if (truncated && status == TeslaKey.SESSION_INVALID) {
-            handshakeIncomplete();
+            if (!mChecking) {
+                handshakeIncomplete();
+            }
             return;
         }
         if (status == TeslaKey.SESSION_OK) {
@@ -738,7 +746,9 @@ class TeslaController {
             ms = HANDSHAKE_SILENCE_MS; // the rest is probably lost: ask again
         }
         if (ms > 0) {
-            armReplyTimerFor(ms);
+            var settle = mState == STATE_WAIT_SESSION && ms > SETTLE_MS && canVerifyPartial();
+            armReplyTimerFor(settle ? SETTLE_MS : ms);
+            mSettling = settle;
         } else {
             clearReplyTimer();
             onReplyTimeout();
@@ -791,6 +801,35 @@ class TeslaController {
 
     // --- Timers / reporting -------------------------------------------------
 
+    // Is enough of the handshake reply here to verify it?
+    hidden function canVerifyPartial() {
+        var part = mBle.partialReply();
+        if (part == null) {
+            return false;
+        }
+        try {
+            var r = TeslaProto.parseTruncated(part);
+            return r.hasKey(:sessionInfo) && r.hasKey(:sessionInfoTag)
+                && r[:sessionInfoTag].size() >= TeslaCrypto.MIN_TAG_BYTES
+                && !(r.hasKey(:fault) && r[:fault] != 0);
+        } catch (e) {
+            return false; // garbage, e.g. a chunk in the middle was lost
+        }
+    }
+
+    // No chunk for SETTLE_MS: go on with what there is of the handshake reply.
+    // If it does not verify, keep listening.
+    hidden function checkPartial() {
+        mChecking = true;
+        mBle.checkPartialReply();
+        mChecking = false;
+        if (mState != STATE_WAIT_SESSION) {
+            mBle.dropPartialReply();
+        } else if (mRetryTimer == null) {
+            armReplyTimerFor(HANDSHAKE_SILENCE_MS - SETTLE_MS);
+        }
+    }
+
     hidden function armReplyTimerFor(ms) {
         clearReplyTimer();
         mReplyTimer = new Timer.Timer();
@@ -798,6 +837,7 @@ class TeslaController {
     }
 
     hidden function clearReplyTimer() {
+        mSettling = false;
         if (mReplyTimer != null) {
             mReplyTimer.stop();
             mReplyTimer = null;
@@ -805,9 +845,14 @@ class TeslaController {
     }
 
     function onReplyTimeout() {
+        var settled = mSettling;
         clearReplyTimer();
         if (mState == STATE_IDLE) {
             return; // the attempt is over, keep its result
+        }
+        if (settled) {
+            checkPartial();
+            return;
         }
         if (isWaiting() && mSentMs != null) {
             mBle.handOverPartialReply();
@@ -819,7 +864,7 @@ class TeslaController {
             result(false, "Timed out waiting for key card.");
         } else if (mSentMs == null) {
             // Not fully written, so the car cannot have acted on it.
-            result(false, "Bluetooth stalled while sending. Get closer and try again.");
+            result(false, "Bluetooth stalled while sending. Try again.");
         } else if (mState == STATE_WAIT_SESSION && mHandshakes < MAX_HANDSHAKE_RETRIES) {
             mHandshakes++;
             TeslaLog.add("no answer, handshake again (" + mHandshakes + ")");

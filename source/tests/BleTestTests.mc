@@ -246,7 +246,7 @@ module BleTestTests {
         Test.assertMessage(!TeslaLog.gFullRx, "full hex left on");
         var l = summary(logger, 3);
         Test.assertEqual(l[3], "J no address: SESSION VERIFIED, 1 handshakes, 1 replies, "
-            + "longest 118B, tag 14B, rx 1 chunks");
+            + "longest 118B, tag 12B, rx 1 chunks");
         TeslaLog.clear();
         forgetAddressLength();
         return true;

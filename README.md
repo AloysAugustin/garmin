@@ -406,7 +406,10 @@ sideload it from the Connect IQ simulator / VS Code extension.
   command is sent, so none is used twice.
 - Session-info responses from the car are integrity-checked before use. If
   Bluetooth loses the end of one, it is accepted only when all the session
-  info and at least 8 bytes of its 32-byte tag arrived and match.
+  info and at least 6 bytes of its 32-byte tag arrived, and every tag byte that
+  arrived matches. Those 48 bits can't be tried offline: a forger would have to
+  guess them in replies sent to the watch while a command is running. A
+  complete response needs the whole tag.
 - Never commit your `certs/` developer keys (see `.gitignore`).
 
 ### Does using HMAC instead of AES-GCM weaken security?

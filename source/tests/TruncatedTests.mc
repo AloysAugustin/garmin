@@ -3,6 +3,23 @@ using Toybox.Application;
 using Toybox.System;
 using Toybox.Lang;
 
+// Notes how long the controller waits for the next chunk.
+(:test)
+class TimedController extends TeslaController {
+    var waits = [];
+
+    function initialize(key) {
+        TeslaController.initialize(key);
+    }
+    hidden function armReplyTimerFor(ms) {
+        TeslaController.armReplyTimerFor(ms);
+        waits.add(ms);
+    }
+    function lastWait() {
+        return waits[waits.size() - 1];
+    }
+}
+
 // Replies whose end never arrives: on a real Instinct 2 often only 3-6 of the
 // 9 chunks of the session info reply do.
 (:test)
@@ -43,27 +60,28 @@ module TruncatedTests {
     // message, and how much of it is in the first 6 chunks.
     (:test)
     function testReplyLayout(logger) {
-        var want = [[16, 175, 0], [2, 161, 8], [1, 160, 9], [0, 155, 14]];
+        var want = [[16, 177, 0], [2, 163, 6], [1, 162, 7], [0, 157, 12]];
         for (var i = 0; i < want.size(); i++) {
             var address = hex(CryptoTests.ROUTING_ADDR).slice(0, want[i][0]);
             var reply = answered(address)[1];
             Test.assertEqual(reply.size(), want[i][1]);
             var r = TeslaProto.parseTruncated(reply.slice(0, 118));
-            Test.assertMessage(r.hasKey(:sessionInfo), "session info not complete");
+            // With 16 bytes not even the session info is complete.
+            Test.assertEqual(r.hasKey(:sessionInfo), want[i][0] < 16);
             Test.assertEqual(r.hasKey(:sessionInfoTag) ? r[:sessionInfoTag].size() : 0, want[i][2]);
         }
         return true;
     }
 
     // Cut at every possible place: accepted only with the whole session info
-    // and at least 8 bytes of the tag.
+    // and at least 6 bytes of the tag.
     (:test)
     function testEveryCut(logger) {
         var reply = answered([0x5a]b)[1];
         for (var size = 0; size <= reply.size(); size++) {
             var a = answered([0x5a]b);
             var ok = apply(a[0], a[1], size) == TeslaKey.SESSION_OK;
-            Test.assertEqualMessage(ok, size >= 109 + 8, "cut at " + size);
+            Test.assertEqualMessage(ok, size >= 111 + 6, "cut at " + size);
             Test.assertEqual(a[0].hasSession(VCSEC), ok);
         }
         return true;
@@ -71,9 +89,9 @@ module TruncatedTests {
 
     (:test)
     function testWrongTag(logger) {
-        for (var i = 0; i < 9; i++) { // each of the 9 tag bytes that arrive
+        for (var i = 0; i < 7; i++) { // each of the 7 tag bytes that arrive
             var a = answered([0x5a]b);
-            a[1][109 + i] = a[1][109 + i] ^ 0x01;
+            a[1][111 + i] = a[1][111 + i] ^ 0x01;
             Test.assertEqualMessage(apply(a[0], a[1], 118), TeslaKey.SESSION_INVALID, "tag byte " + i);
         }
         // Each part of the session info is covered by the tag: counter, public
@@ -94,9 +112,9 @@ module TruncatedTests {
 
     (:test)
     function testTooFewTagBytes(logger) {
-        for (var n = 0; n < 8; n++) {
+        for (var n = 0; n < 6; n++) {
             var a = answered([0x5a]b);
-            Test.assertEqualMessage(apply(a[0], a[1], 109 + n), TeslaKey.SESSION_INVALID, n + " tag bytes");
+            Test.assertEqualMessage(apply(a[0], a[1], 111 + n), TeslaKey.SESSION_INVALID, n + " tag bytes");
         }
         // A complete reply must have the whole tag, and a cut-off one can't
         // claim that the tag is short.
@@ -105,14 +123,14 @@ module TruncatedTests {
         r[:sessionInfoTag] = r[:sessionInfoTag].slice(0, 9);
         Test.assertEqual(a[0].applySessionInfo(VCSEC, r), TeslaKey.SESSION_INVALID);
         var short = a[1].slice(0, 118);
-        short[108] = 20; // declared length of the tag
+        short[110] = 20; // declared length of the tag
         Test.assert(!TeslaProto.parseTruncated(short).hasKey(:sessionInfoTag));
         return true;
     }
 
     (:test)
     function testIncompleteClock(logger) {
-        for (var size = 98; size < 103; size++) { // the clock is bytes 98 to 102
+        for (var size = 98; size < 105; size++) { // clock: 98 to 102, handle: 103, 104
             var a = answered([0x5a]b);
             var r = TeslaProto.parseTruncated(a[1].slice(0, size));
             Test.assertMessage(!r.hasKey(:sessionInfo), "incomplete at " + size);
@@ -189,7 +207,7 @@ module TruncatedTests {
         var key = new TeslaKey();
         key.setTestIdentity(TeslaCrypto.reverseBytes(hex(CryptoTests.CLIENT_PRIV)), CryptoTests.VIN, null);
         key.dropSession();
-        var c = new TeslaController(key);
+        var c = new TimedController(key);
         var ble = new WiredBle(c);
         var sink = new FakeSink();
         c.setTestBle(ble);
@@ -270,23 +288,153 @@ module TruncatedTests {
         return true;
     }
 
-    // Always cut too early: four handshakes, then the right message.
+    // Always cut too early: six handshakes, then the right message.
     (:test)
     function testIncompleteReplyText(logger) {
         var s = startLock();
-        for (var i = 1; i <= 4; i++) {
+        for (var i = 1; i <= 6; i++) {
             var handshake = s[1].sentMessage();
             Test.assertMessage(Pb.decode(handshake).hasKey(14), "handshake " + i);
             Test.assert(s[2].ok == null);
             s[1].receive(SlowLinkTests.sessionReply(handshake), 5);
             s[1].receive(broadcast(), 1);
-            if (i < 4) {
+            if (i < 6) {
                 s[0].onRetryTimer();
             }
         }
         Test.assertEqual(s[2].ok, false);
-        Test.assertMessage(s[2].msg.find("Incomplete reply") == 0, s[2].msg);
+        Test.assertEqual(s[2].msg, "Incomplete reply. Try again.");
         s[0].flushLog();
+        TeslaLog.clear();
+        return true;
+    }
+
+    // The car's counter is part of the session info, before the tag: the higher
+    // it is, the less of the tag is in the first 6 chunks. [counter, tag bytes].
+    const COUNTERS = [[0, 9], [1, 7], [127, 7], [128, 6], [16383, 6]];
+
+    (:test)
+    function testCounters(logger) {
+        for (var i = 0; i < COUNTERS.size(); i++) {
+            var counter = COUNTERS[i][0];
+            var n = COUNTERS[i][1];
+            var key = answered([0x5a]b)[0];
+            var reply = SlowLinkTests.sessionReplyWith(key.buildHandshake(VCSEC), counter);
+            Test.assertEqual(reply.size(), 160 + 9 - n);
+            Test.assertEqual(TeslaProto.parseTruncated(reply.slice(0, 118))[:sessionInfoTag].size(), n);
+            for (var j = 0; j < n; j++) {
+                var bad = reply.slice(0, null);
+                bad[118 - n + j] = bad[118 - n + j] ^ 0x80;
+                Test.assertEqualMessage(apply(key, bad, 118), TeslaKey.SESSION_INVALID,
+                    "counter " + counter + ", wrong tag byte " + j);
+            }
+            Test.assertEqualMessage(apply(key, reply, 118 - n + 5), TeslaKey.SESSION_INVALID,
+                "counter " + counter + ", 5 tag bytes");
+            Test.assertEqualMessage(apply(key, reply, 118), TeslaKey.SESSION_OK, "counter " + counter);
+
+            // The same in a whole Lock: the command has the next counter.
+            var s = startLock();
+            s[1].receive(SlowLinkTests.sessionReplyWith(s[1].sentMessage(), counter), 6);
+            s[0].onReplyTimeout();
+            var command = s[1].sentMessage();
+            Test.assertMessage(command != null && Pb.decode(command).hasKey(10), "no command, counter " + counter);
+            Test.assertEqual(SessionCacheTests.counterOf(command), counter + 1);
+            s[0].cancel();
+        }
+        TeslaLog.clear();
+        return true;
+    }
+
+    // Enough of the tag is there after 6 chunks: wait only 1.5 s more.
+    (:test)
+    function testEarlyCheck(logger) {
+        var s = startLock();
+        var all = SlowLinkTests.chunks(SlowLinkTests.sessionReply(s[1].sentMessage()));
+        for (var i = 0; i < 5; i++) {
+            s[1].onCharacteristicChanged(null, all[i]);
+            Test.assertEqualMessage(s[0].lastWait(), 10000, "chunk " + (i + 1));
+        }
+        s[1].onCharacteristicChanged(null, all[5]);
+        Test.assertEqual(s[0].lastWait(), 1500);
+        Test.assertMessage(s[1].sentMessage() == null, "did not wait for the rest");
+        s[0].onReplyTimeout();
+        var command = s[1].sentMessage();
+        Test.assertMessage(command != null && Pb.decode(command).hasKey(10), "no command");
+
+        // The rest comes after all: ignored, and the answer still counts.
+        for (var i = 6; i < 9; i++) {
+            s[1].onCharacteristicChanged(null, all[i]);
+        }
+        Test.assertMessage(s[1].sentMessage() == null, "late chunks caused a message");
+        Test.assert(s[2].ok == null);
+        s[1].receive(lockReply(command), 2);
+        Test.assertEqual(s[2].msg, "Lock OK");
+        s[0].flushLog();
+        TeslaLog.clear();
+        return true;
+    }
+
+    // A 7th chunk within the 1.5 s: wait 1.5 s again, and use it too. With the
+    // 9th the reply is complete and needs no waiting.
+    (:test)
+    function testSeventhChunk(logger) {
+        for (var last = 7; last <= 9; last += 2) {
+            var s = startLock();
+            var all = SlowLinkTests.chunks(SlowLinkTests.sessionReply(s[1].sentMessage()));
+            for (var i = 0; i < last; i++) {
+                s[1].onCharacteristicChanged(null, all[i]);
+            }
+            if (last < 9) {
+                Test.assertEqual(s[0].lastWait(), 1500);
+                Test.assert(s[1].sentMessage() == null);
+                s[0].onReplyTimeout();
+            }
+            var command = s[1].sentMessage();
+            Test.assertMessage(command != null && Pb.decode(command).hasKey(10), "no command");
+            s[0].cancel();
+        }
+        // A wrong byte in the 7th chunk counts, though the first 7 tag bytes
+        // are right.
+        var s = startLock();
+        var all = SlowLinkTests.chunks(SlowLinkTests.sessionReply(s[1].sentMessage()));
+        all[6][10] = all[6][10] ^ 0x01;
+        for (var i = 0; i < 7; i++) {
+            s[1].onCharacteristicChanged(null, all[i]);
+        }
+        s[0].onReplyTimeout();
+        Test.assertMessage(s[1].sentMessage() == null, "wrong tag byte accepted");
+        s[0].cancel();
+        TeslaLog.clear();
+        return true;
+    }
+
+    // The early check fails: no new handshake yet, listen for the rest of the
+    // 10 s, then ask again.
+    (:test)
+    function testEarlyCheckFails(logger) {
+        for (var i = 0; i < 2; i++) {
+            var s = startLock();
+            var bad = SlowLinkTests.sessionReply(s[1].sentMessage());
+            bad[112] = bad[112] ^ 0x01;
+            s[1].receive(bad, 6);
+            Test.assertEqual(s[0].lastWait(), 1500);
+            s[0].onReplyTimeout();
+            Test.assertEqual(s[0].lastWait(), 8500);
+            Test.assertMessage(s[1].sentMessage() == null, "did not keep listening");
+            Test.assert(s[2].ok == null);
+            if (i == 0) {
+                s[0].onReplyTimeout();       // silence
+            } else {
+                s[1].receive(broadcast(), 3); // the car's next message
+            }
+            s[0].onRetryTimer();
+            var second = s[1].sentMessage();
+            Test.assertMessage(second != null && Pb.decode(second).hasKey(14), "no second handshake");
+            s[1].receive(SlowLinkTests.sessionReply(second), 6);
+            s[0].onReplyTimeout();
+            Test.assert(Pb.decode(s[1].sentMessage()).hasKey(10));
+            s[0].cancel();
+        }
         TeslaLog.clear();
         return true;
     }

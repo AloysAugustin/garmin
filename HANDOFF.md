@@ -48,7 +48,7 @@ fenix7, venu3):
   unchanged.
 - **Next log: the end of the session info reply was lost**, with the integrity
   tag in it. Requests now use a 1-byte routing address, and a cut-off reply is
-  accepted if at least 8 tag bytes match.
+  accepted if enough of the tag arrived (now 6 bytes, see below) and matches.
 - **It works on the real car (build 05775ba):** BLE test H verified, then
   Unlock OK in 26.5 s. The first handshake reply was cut after 5 chunks both
   times, the second one was complete: there is no fixed 6-chunk limit, as we
@@ -58,6 +58,15 @@ fenix7, venu3):
   commands in a row, then one after some hours**, and read the last log line of
   each (`total 9.9s, cached session`). Watch for "may have worked" after a
   long pause: then the car's refusal was cut off.
+- **After the first accepted command most handshakes failed**: the car's
+  counter was no longer 0, which made its reply 2 bytes longer, and 6 chunks
+  then hold 7 tag bytes instead of 9 (6 from counter 128 to 16383). We required
+  8; now 6. Also new: 1.5 s instead of 10 s of waiting once that much is there,
+  and up to 6 handshakes per command. **Next: check at the car** that `tag 7B`
+  is now followed by `session ok`, and how many handshakes a command needs.
+  From counter 16384 on, 6 chunks hold only 5 tag bytes and a longer reply is
+  needed; if that ever comes near, try the BLE test variant without an address
+  (5 bytes shorter).
 - New **Debug log** menu item: last ~80 steps (scan, rssi, connection state,
   tx/rx sizes and protobuf fields, faults, result), kept across restarts.
   No keys or VIN. Ask the owner for a photo of it after a failed try.

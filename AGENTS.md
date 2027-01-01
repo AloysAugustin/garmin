@@ -256,7 +256,7 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
 - `minApiLevel` is **3.1.0** (was 3.3.0 for no recorded reason): that adds
   vívoactive 3 Music/LTE, FR 645 Music and D2 Air, whose last firmware is
   API 3.1–3.2 but has every API used. Tests pass on vívoactive 3 Music.
-- Unit tests: 71 (incl. `SlowLinkTests`, `TruncatedTests`, `SessionCacheTests`,
+- Unit tests: 75 (incl. `SlowLinkTests`, `TruncatedTests`, `SessionCacheTests`,
   `BleTestTests`) pass on instinct2
   (2027-01-01);
   34 on instinct2, fenix7 and venu3; 32 (incl. beacon `AdvTests`, SDK 9.3.1) pass on instinct2,
@@ -316,22 +316,34 @@ indications and write with response):
   came, then the car's next message started. With build 05775ba the first
   reply was cut after 5 chunks in both runs, and the second one, on the same
   connection, was complete with the full 32-byte tag. So asking again is what
-  helps; why the first is cut is unknown.
+  helps; why replies are cut is unknown (the signal was strong). Of 13 replies
+  logged since, 5 reached 6 chunks.
   - Field order on the wire: to_destination (our address, 20 B for a 16-byte
     one), from_destination (4), session_info (94), signature_data with the tag
-    (38), request_uuid (19). With a 16-byte address the tag is at framed bytes
-    126-158.
+    (38), request_uuid (19). Sizes with the car's counter at 0; with a 16-byte
+    address the tag is then at framed bytes 126-158.
+  - **The reply grows with the car's counter**, which is in the session info,
+    before the tag. Protobuf leaves it out at 0, so the reply (1-byte address)
+    was 160 bytes before the first accepted command and is 162 since. Tag bytes
+    in the first 6 chunks: **9 at counter 0, 7 at 1-127, 6 at 128-16383**, 5
+    from 16384 on (then 6 chunks are no longer enough). The minimum was 8 at
+    first, so after the first command most handshakes failed ("session info
+    complete, tag 7B").
+  - The fake car in `SlowLinkTests` has the same sizes: its session info has
+    the 2-byte field 6 (`handle`, our guess for 2 bytes the real one has).
   - **We use a 1-byte routing address** (`TeslaKey.DEFAULT_ADDRESS_LENGTH`):
     shorter replies, and a tag that comes sooner. The car answers it (Tesla's
-    client always sends 16 bytes). If 6 chunks arrive, they hold 9 tag bytes
-    (8 with a counter of 128 and up). 2 bytes or no address: not tried.
+    client always sends 16 bytes). 2 bytes or no address: not tried.
   - `TeslaFramer` starts a new message at every chunk that looks like one
     (`00 1f 1a`, `00 xx 32`, `00 xx 3a`) and hands over an unfinished reply as
     truncated. `TeslaProto.parseTruncated` keeps complete fields only, plus
     the part of the tag that arrived.
   - A truncated session info is accepted only if all of it is there and at
-    least 8 tag bytes match (`verifyTruncatedSessionInfo`; a complete reply
-    needs all 32). **Never relax this.** A truncated reply to a command can
+    least 6 tag bytes arrived (`MIN_TAG_BYTES`), and every one that arrived
+    matches (`verifyTruncatedSessionInfo`; a complete reply needs all 32). 48
+    bits are enough because they can only be guessed online: by sending replies
+    to the watch while a command is running, a few tries per user action.
+    **Don't go lower.** A truncated reply to a command can
     report a fault, never success.
   - Without an address a reply counts as ours only if it echoes a request uuid
     of ours or passes a tag check (`isForUs`, `isHandshakeReply`).
@@ -357,8 +369,12 @@ indications and write with response):
   connection. Subscribing takes ~6 s; received chunks were up to 5 s apart
   with indications.
 - A write without response can get lost: if nothing (more) of a reply comes for
-  10 s, or the reply was cut too early, the handshake is sent again, 3 times
-  at most.
+  10 s, or the reply was cut too early, the handshake is sent again, up to 6
+  handshakes per command.
+  Once the session info and 6 tag bytes are there, the wait for another chunk
+  is only 1.5 s (`SETTLE_MS`), then what arrived is verified. If that fails, it
+  keeps listening for the rest of the 10 s; if it works, late chunks of that
+  reply are ignored (`TeslaFramer.mSkip`).
   Answers to the earlier ones are still accepted (`TeslaKey.verifyInfo`).
   **Commands are never repeated on silence.**
 - After a command the reply timer starts when the write is finished and
