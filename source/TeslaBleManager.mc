@@ -546,10 +546,27 @@ class TeslaBleManager extends Ble.BleDelegate {
         }
     }
 
-    // Forget an unfinished reply, before asking for a new one.
-    function dropPartialReply() {
-        if (mFramer.replyInProgress()) {
-            mFramer.reset("asking again");
+    // The routing address that replies to us carry.
+    function setReplyAddress(address) {
+        mFramer.setAddress(address);
+    }
+
+    // The rest of a reply is not coming: pass on what there is, if anything.
+    function handOverPartialReply() {
+        var partial = mFramer.takePartial();
+        if (partial != null && mDevice != null) {
+            deliver(partial);
+        }
+    }
+
+    hidden function deliver(entry) {
+        mLastMsgStartMs = entry[1];
+        if (entry[2]) {
+            TeslaLog.message("cut off", entry[0]);
+            mListener.onBleTruncated(entry[0]);
+        } else {
+            TeslaLog.message("msg", entry[0]);
+            mListener.onBleMessage(entry[0]);
         }
     }
 
@@ -564,10 +581,7 @@ class TeslaBleManager extends Ble.BleDelegate {
             mListener.onBleReplyChunk();
         }
         for (var i = 0; i < messages.size() && mDevice != null; i++) {
-            var message = messages[i][0];
-            mLastMsgStartMs = messages[i][1];
-            TeslaLog.message("msg", message);
-            mListener.onBleMessage(message);
+            deliver(messages[i]);
         }
     }
 
@@ -575,7 +589,7 @@ class TeslaBleManager extends Ble.BleDelegate {
         return mRxChunks;
     }
 
-    // When the first chunk of the message last passed to onBleMessage arrived.
+    // When the first chunk of the message last passed on arrived.
     function lastMessageStartedAt() {
         return mLastMsgStartMs;
     }

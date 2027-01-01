@@ -14,6 +14,14 @@ class TeslaKey {
     const STORE_PRIV = "clientPriv";
     const STORE_PUB = "clientPub";
     const STORE_VIN = "vin";
+    const STORE_ADDRESS_LENGTH = "addrLen";
+
+    // Length of the routing address we ask the car to reply to. Tesla's client
+    // uses 16 bytes, but the car repeats it in its reply, and an Instinct 2
+    // receives only the first 120 bytes of that: with 16 the integrity tag is
+    // lost, with 1 there are 8-9 bytes of it. The BLE test stores the length
+    // that worked.
+    const DEFAULT_ADDRESS_LENGTH = 1;
 
     // How far in the future (vehicle seconds) a command is valid.
     const COMMAND_TTL = 30;
@@ -44,14 +52,17 @@ class TeslaKey {
     //     :replyCounters (counters of replies accepted for that command) }
     hidden var mSessions;
 
-    // The routing address for the current BLE connection (16 random bytes).
+    // The routing address for the current BLE connection: random, possibly
+    // empty (requests then have no from_destination).
     hidden var mRoutingAddr;
+    hidden var mAddressLength;
 
     function initialize() {
         mSessions = {};
         loadKeyPair();
         loadVin();
         loadEncrypt();
+        loadAddressLength();
         newRoutingAddress();
     }
 
@@ -149,7 +160,31 @@ class TeslaKey {
     // --- Connection-scoped state -------------------------------------------
 
     function newRoutingAddress() {
-        mRoutingAddr = Cryptography.randomBytes(16);
+        mRoutingAddr = mAddressLength == 0 ? []b : Cryptography.randomBytes(mAddressLength);
+    }
+
+    function routingAddress() {
+        return mRoutingAddr;
+    }
+
+    // Use the stored length again (after the BLE test tried others).
+    function loadAddressLength() {
+        var n = Application.Storage.getValue(STORE_ADDRESS_LENGTH);
+        mAddressLength = (n instanceof Lang.Number && n >= 0 && n <= 16)
+            ? n : DEFAULT_ADDRESS_LENGTH;
+    }
+
+    // For the next newRoutingAddress(); not stored.
+    function setAddressLength(n) {
+        mAddressLength = n;
+    }
+
+    function storeAddressLength() {
+        Application.Storage.setValue(STORE_ADDRESS_LENGTH, mAddressLength);
+    }
+
+    function addressLength() {
+        return mAddressLength;
     }
 
     // Drop all session state (e.g. on disconnect).
@@ -166,11 +201,46 @@ class TeslaKey {
     // message to a domain, another client's reply) is not for us: Tesla's
     // client drops those too (internal/dispatcher), and taking one for our
     // reply could show a false "OK".
+    //
+    // A reply without an address (we may have sent none) only counts if it
+    // names one of our requests, or is encrypted: openReply() then checks that
+    // it answers our last command.
     function isForUs(routable) {
-        if (!routable.hasKey(:toAddress)) {
-            return false;
+        if (hasAddress(routable)) {
+            return TeslaCrypto.constantTimeEquals(routable[:toAddress], mRoutingAddr);
         }
-        return TeslaCrypto.constantTimeEquals(routable[:toAddress], mRoutingAddr);
+        if (routable.hasKey(:toDomain)) {
+            return false; // a broadcast
+        }
+        return routable.hasKey(:gcmResponse)
+            || (routable.hasKey(:requestUuid) && isOurRequest(routable[:requestUuid]));
+    }
+
+    // The same while waiting for session info. That is only accepted with a
+    // tag for one of our requests, so without an address it may be looked at
+    // too, and so may a cut-off reply (its request uuid comes last).
+    function isHandshakeReply(routable) {
+        return isForUs(routable)
+            || (!hasAddress(routable) && !routable.hasKey(:toDomain)
+                && !routable.hasKey(:fault)
+                && (routable.hasKey(:sessionInfo) || routable.hasKey(:truncated)));
+    }
+
+    hidden function hasAddress(routable) {
+        return routable.hasKey(:toAddress) && routable[:toAddress].size() > 0;
+    }
+
+    hidden function isOurRequest(uuid) {
+        var sessions = mSessions.values();
+        for (var i = 0; i < sessions.size(); i++) {
+            var list = sessions[i].hasKey(:challenges) ? sessions[i][:challenges] : [];
+            for (var j = 0; j < list.size(); j++) {
+                if (TeslaCrypto.constantTimeEquals(uuid, list[j])) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // The car read its clock when it started sending the session info, but on
@@ -225,7 +295,8 @@ class TeslaKey {
 
     // True if the session info in a reply is signed for one of our recent
     // requests. VCSEC usually doesn't say which one; if it echoes a
-    // request_uuid, only that one counts.
+    // request_uuid, only that one counts. Of a reply that was cut off, the
+    // part of the tag that arrived must match, at least MIN_TAG_BYTES of it.
     hidden function verifyInfo(key, sess, routable) {
         var echoed = routable.hasKey(:requestUuid) && routable[:requestUuid].size() > 0
             ? routable[:requestUuid] : null;
@@ -234,15 +305,20 @@ class TeslaKey {
             if (echoed != null && !TeslaCrypto.constantTimeEquals(echoed, list[i])) {
                 continue;
             }
-            if (TeslaCrypto.verifySessionInfo(key, vinBytes(), list[i],
-                    routable[:sessionInfo], routable[:sessionInfoTag])) {
+            var ok = routable.hasKey(:truncated)
+                ? TeslaCrypto.verifyTruncatedSessionInfo(key, vinBytes(), list[i],
+                    routable[:sessionInfo], routable[:sessionInfoTag])
+                : TeslaCrypto.verifySessionInfo(key, vinBytes(), list[i],
+                    routable[:sessionInfo], routable[:sessionInfoTag]);
+            if (ok) {
                 return true;
             }
         }
         return false;
     }
 
-    // Consume a handshake response (parsed RoutableMessage dict). Derives the
+    // Consume a handshake response (from parseRoutable or parseTruncated, which
+    // leaves out session info that is not complete). Derives the
     // shared key, verifies the session-info HMAC, and records session state.
     // Returns SESSION_OK, SESSION_NOT_PAIRED or SESSION_INVALID.
     function applySessionInfo(domain, routable) {
@@ -259,7 +335,13 @@ class TeslaKey {
             return SESSION_INVALID;
         }
 
-        var key = TeslaCrypto.deriveSharedKey(mPriv, info[:publicKey]);
+        var key = null;
+        try {
+            key = TeslaCrypto.deriveSharedKey(mPriv, info[:publicKey]);
+        } catch (e) {
+            // Not a point on the curve, e.g. because a chunk in the middle of
+            // the reply was lost.
+        }
         if (key == null) {
             return SESSION_INVALID;
         }

@@ -43,6 +43,11 @@ module TeslaCrypto {
     // UniversalMessage.Flags bit mask: 1 << FLAG_ENCRYPT_RESPONSE.
     const FLAG_ENCRYPT_RESPONSE_MASK = 2;
 
+    const SESSION_TAG_SIZE = 32;
+    // Least part of it that authenticates a cut-off reply (64 bits: a forger
+    // gets one guess per reply, online).
+    const MIN_TAG_BYTES = 8;
+
     const SHARED_KEY_SIZE = 16; // K is a 128-bit key (first 16 bytes of SHA1).
 
     // --- Key management -----------------------------------------------------
@@ -250,12 +255,26 @@ module TeslaCrypto {
     // Verify the HMAC tag the vehicle attaches to its session-info response:
     //   expected = HMAC-SHA256(SESSION_INFO_KEY, M || encodedSessionInfo)
     function verifySessionInfo(k, vinBytes, challenge, encodedInfo, tag) {
-        var m = sessionInfoMetadata(vinBytes, challenge);
+        return constantTimeEquals(sessionInfoTag(k, vinBytes, challenge, encodedInfo), tag);
+    }
+
+    // The same for a reply whose end was lost: `tag` is the part of the tag
+    // that arrived. At least MIN_TAG_BYTES must be there, and all of it must
+    // match. Only for replies that really were cut off: a complete one must
+    // have the whole tag.
+    function verifyTruncatedSessionInfo(k, vinBytes, challenge, encodedInfo, tag) {
+        if (tag.size() < MIN_TAG_BYTES || tag.size() > SESSION_TAG_SIZE) {
+            return false;
+        }
+        var expected = sessionInfoTag(k, vinBytes, challenge, encodedInfo);
+        return constantTimeEquals(expected.slice(0, tag.size()), tag);
+    }
+
+    function sessionInfoTag(k, vinBytes, challenge, encodedInfo) {
         var input = []b;
-        input.addAll(m);
+        input.addAll(sessionInfoMetadata(vinBytes, challenge));
         input.addAll(encodedInfo);
-        var expected = hmacSha256(sessionInfoKey(k), input);
-        return constantTimeEquals(expected, tag);
+        return hmacSha256(sessionInfoKey(k), input);
     }
 
     // --- Utilities ----------------------------------------------------------
@@ -284,14 +303,15 @@ module TeslaCrypto {
 
     // Lower-case hex of a ByteArray.
     function toHex(bytes) {
-        var hex = "0123456789abcdef";
-        var out = "";
-        for (var i = 0; i < bytes.size(); i++) {
-            var b = bytes[i] & 0xff;
-            out += hex.substring(b >> 4, (b >> 4) + 1);
-            out += hex.substring(b & 0xf, (b & 0xf) + 1);
+        // Native: a loop over every byte of a BLE test log could take longer
+        // than the watchdog allows.
+        if (bytes.size() == 0) {
+            return "";
         }
-        return out;
+        return StringUtil.convertEncodedString(bytes, {
+            :fromRepresentation => StringUtil.REPRESENTATION_BYTE_ARRAY,
+            :toRepresentation => StringUtil.REPRESENTATION_STRING_HEX
+        }).toLower();
     }
 
     // Parse a hex string into a ByteArray (ignores anything non-hex-ish length).

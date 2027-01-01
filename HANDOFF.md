@@ -45,8 +45,13 @@ fenix7, venu3):
   (0x32) was ever seen. The profile was also registered twice (fixed).
 - **BLE test result: notifications and write without response are the way**
   (details in AGENTS.md). Handshake and commands now use them; pairing is
-  unchanged. **Next: try *Lock* at the car**, which should take seconds
-  instead of minutes. If it fails, run *BLE test* and read the log.
+  unchanged.
+- **Next log: the end of the session info reply never arrives**, and the
+  integrity tag was in that part (AGENTS.md, "The end of a long reply never
+  arrives"). Requests now use a 1-byte routing address, which moves the tag
+  forward, and a cut-off reply is accepted if at least 8 tag bytes match.
+  **Next: run *BLE test* (variants H-K) at the car**: does the car answer a
+  short address? It stores the length that works; then try *Lock*.
 - Speed-ups to try once Lock works: cache the session between uses
   (protocol.md "Caching session state": skips the handshake).
 - New **Debug log** menu item: last ~80 steps (scan, rssi, connection state,

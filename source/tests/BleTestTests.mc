@@ -1,4 +1,5 @@
 using Toybox.Test;
+using Toybox.Application;
 using Toybox.System;
 using Toybox.Lang;
 
@@ -22,6 +23,43 @@ class CountingBle extends TeslaBleManager {
     function dropFakeCharacteristic() {
         mDevice = null;
         mWriteChar = null;
+    }
+}
+
+// The real BLE layer on a fake connection, for whole exchanges.
+(:test)
+class WiredBle extends CountingBle {
+    hidden var mSeen = 0;
+
+    function initialize(listener) {
+        CountingBle.initialize(listener);
+    }
+    function connect(name) {
+        useFakeCharacteristic();
+        mFramer.reset("new attempt");
+        mListener.onBleReady();
+    }
+    function disconnect() {
+        dropFakeCharacteristic();
+    }
+    // Let the message being sent go out, and return it.
+    function sentMessage() {
+        var writes = mWriteChar.writes;
+        while (mWriting) {
+            onCharacteristicWrite(null, 0);
+        }
+        var framed = []b;
+        for (; mSeen < writes.size(); mSeen++) {
+            framed.addAll(writes[mSeen][0]);
+        }
+        return framed.size() == 0 ? null : framed.slice(2, null);
+    }
+    // The car sends `message`, of which only the first `count` chunks arrive.
+    function receive(message, count) {
+        var all = SlowLinkTests.chunks(message);
+        for (var i = 0; i < count && i < all.size(); i++) {
+            onCharacteristicChanged(null, all[i]);
+        }
     }
 }
 
@@ -115,62 +153,102 @@ module BleTestTests {
         return s;
     }
 
-    // Nothing verifies: all three variants run, whatever goes wrong.
+    // The address length is stored by the test: start and leave without one.
+    function forgetAddressLength() {
+        Application.Storage.deleteValue("addrLen");
+    }
+
+    // Nothing verifies: all four variants run, whatever goes wrong.
     (:test)
     function testAllVariantsRun(logger) {
+        forgetAddressLength();
         var s = started();
         var t = s[0];
         var ble = s[1];
-        t.onBleReady();                                     // E: silence
-        t.onBleChunkSent();
-        t.onBleSent();
-        TeslaLog.chunk("rx", [0x00, 0x1f, 0x1a]b, null);
-        TeslaLog.chunk("rx", [0x00, 0x9c, 0x32]b, null);
-        t.onBleMessage([0x1a, 0x00]b);                      // the car's own message
-        Test.assertEqualMessage(TeslaLog.lines().size(), 1, "logged during a variant");
+        t.onBleReady();                                     // H: cut-off replies
+        for (var i = 1; i <= 6; i++) {
+            Test.assertEqual(ble.sent.size(), i);
+            t.onBleChunkSent();
+            t.onBleSent();
+            TeslaLog.chunk("rx", [0x00, 0x1f, 0x1a]b, null);
+            t.onBleMessage([0x1a, 0x00]b);                  // the car's own message
+            t.onBleTruncated(SlowLinkTests.sessionReply(ble.sent[i - 1]).slice(0, 58));
+            t.onBleTruncated(SlowLinkTests.sessionReply(ble.sent[i - 1]).slice(0, 78));
+            Test.assertEqualMessage(TeslaLog.lines().size(), 1, "logged during a variant");
+            t.onTimer();
+        }
+        t.onBleReady();                                     // I: silence
+        for (var i = 7; i <= 12; i++) {
+            t.onBleSent();
+            t.onTimer();
+            t.onTimer();
+        }
+        t.onBleError("Could not subscribe to vehicle");     // J: an error
         t.onTimer();
-        t.onTimer();                                        // F: an error
-        t.onBleError("Could not subscribe to vehicle");
-        t.onTimer();                                        // G: a cut link
-        t.onBleReady();
+        t.onBleReady();                                     // K: a cut link
         t.onBleDisconnected();
         t.onBleError("late");
         t.onTimer();
 
-        Test.assertEqual(ble.connects, 3);
-        Test.assertEqualMessage(ble.sent.size(), 2, "only handshakes");
+        Test.assertEqual(ble.connects, 4);
+        Test.assertEqualMessage(ble.sent.size(), 13, "six handshakes per variant");
+        var uuids = [];
         for (var i = 0; i < ble.sent.size(); i++) {
-            Test.assert(Pb.decode(ble.sent[i]).hasKey(14)); // session_info_request
+            var m = Pb.decode(ble.sent[i]);
+            Test.assertMessage(m.hasKey(14), "only handshakes"); // session_info_request
+            var uuid = TeslaCrypto.toHex(Pb.firstBytes(m, 51));
+            Test.assertMessage(uuids.indexOf(uuid) < 0, "uuid used twice");
+            uuids.add(uuid);
+            Test.assertEqual(Pb.firstBytes(Pb.decode(Pb.firstBytes(m, 7)), 2).size(),
+                i < 6 ? 1 : (i < 12 ? 2 : 16));
         }
-        Test.assertEqual(ble.links.toString(), [[1, false, 0], [1, false, 100], [3, false, 0]].toString());
+        Test.assertEqual(ble.links.toString(),
+            [[1, false, 0], [1, false, 0], [1, false, 0], [1, false, 0]].toString());
         Test.assertMessage(ble.listener == s[3], "link not given back");
-        Test.assertEqual(s[2].ok, true);
-        var l = summary(logger, 3);
-        Test.assert(l[1].find("E cccd 1, no gap: no session info") == 0);
-        Test.assert(l[1].find("rx 2 chunks, heads 1 reply 1 car") != null);
-        Test.assert(l[2].find("F cccd 1, 100 ms gaps: Could not subscribe") == 0);
-        Test.assert(l[3].find("G cccd 3, no gap: disconnected") == 0);
+        Test.assertEqual(s[2].ok, false);
+        Test.assertEqualMessage(s[4].addressLength(), 1, "address length not restored");
+        Test.assertEqual(new TeslaKey().addressLength(), 1);
+        var l = summary(logger, 4);
+        Test.assertEqual(l[1], "H address 1B: incomplete replies, 6 handshakes, 11 replies, "
+            + "longest 78B, tag 0B, rx 6 chunks");
+        Test.assert(l[2].find("I address 2B: no reply, 6 handshakes, 0 replies") == 0);
+        Test.assert(l[3].find("J no address: Could not subscribe") == 0);
+        Test.assert(l[4].find("K address 16B: disconnected, 1 handshakes") == 0);
         TeslaLog.clear();
         return true;
     }
 
+    // Variant J gets its session from a cut-off reply: stop, and use no
+    // address from then on.
     (:test)
     function testStopsWhenVerified(logger) {
+        forgetAddressLength();
         var s = started();
-        s[0].onBleError("Car found but no connection.");    // E
-        s[0].onTimer();                                     // F
-        s[4].setTestIdentity(TeslaCrypto.reverseBytes(TeslaCrypto.fromHex(CryptoTests.CLIENT_PRIV)),
-            CryptoTests.VIN, TeslaCrypto.fromHex(CryptoTests.ROUTING_ADDR));
-        s[0].onBleReady();
-        s[0].onBleSent();
-        s[0].onBleMessage(SlowLinkTests.sessionReply(s[1].sent[0]));
+        s[0].onBleError("Car found but no connection.");    // H
         s[0].onTimer();
-        Test.assertEqualMessage(s[1].connects, 2, "went on after success");
+        s[0].onBleError("Car found but no connection.");    // I
+        s[0].onTimer();
+        s[0].onBleReady();                                  // J
+        s[0].onBleSent();
+        Test.assert(!Pb.decode(s[1].sent[0]).hasKey(7));
+        var chunk = SlowLinkTests.chunks(SlowLinkTests.sessionReply(s[1].sent[0]))[1];
+        TeslaLog.chunk("rx", chunk, null);
+        var held = TeslaLog.held();
+        Test.assertMessage(TeslaLog.format(held[held.size() - 1], true).find(
+            " rx 20B " + TeslaCrypto.toHex(chunk)) != null, "no full hex");
+        s[0].onBleTruncated(SlowLinkTests.sessionReply(s[1].sent[0]).slice(0, 118));
+        s[0].onTimer();
+        Test.assertEqualMessage(s[1].connects, 3, "went on after success");
         Test.assert(s[1].listener == s[3]);
         Test.assertEqual(s[2].ok, true);
-        var l = summary(logger, 2);
-        Test.assert(l[2].find("F cccd 1, 100 ms gaps: SESSION VERIFIED") == 0);
+        Test.assertEqual(s[4].addressLength(), 0);
+        Test.assertEqualMessage(new TeslaKey().addressLength(), 0, "not stored");
+        Test.assertMessage(!TeslaLog.gFullRx, "full hex left on");
+        var l = summary(logger, 3);
+        Test.assertEqual(l[3], "J no address: SESSION VERIFIED, 1 handshakes, 1 replies, "
+            + "longest 118B, tag 14B, rx 1 chunks");
         TeslaLog.clear();
+        forgetAddressLength();
         return true;
     }
 

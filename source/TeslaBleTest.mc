@@ -2,29 +2,37 @@ using Toybox.Timer;
 using Toybox.System;
 using Toybox.Lang;
 
-// Diagnostic for a link that loses data: does only the handshake (never a
-// command), once per way of subscribing and writing, each on a fresh
-// connection. While a variant runs it logs to memory only and leaves the
-// screen alone, so that neither can be what loses chunks; everything is
-// written out between variants, and a summary line per variant at the end.
-// Stops at the first variant whose session info verifies.
+// Diagnostic for a link that loses the end of the car's replies: does only the
+// handshake (never a command), with routing addresses of different lengths.
+// The shorter the address, the more of the integrity tag is in the part that
+// arrives. Each variant gets a fresh connection and up to MAX_HANDSHAKES
+// tries. The first length that gives a verified session is stored and used by
+// the commands.
+//
+// While a variant runs it logs to memory only and leaves the screen alone, so
+// that neither can be what loses chunks; everything is written out between
+// variants, and a summary line per variant at the end.
 //
 // Borrows the controller's TeslaBleManager and receives its callbacks.
 class TeslaBleTest {
 
-    // [name, CCCD value, ms between chunks], all write without response. A-D
-    // (write with response, or indications alone) are settled, see AGENTS.md.
+    // [name, routing address length], all with notifications (CCCD 1) and
+    // write without response. A-G are settled, see AGENTS.md.
     const VARIANTS = [
-        ["E cccd 1, no gap", 0x01, 0],
-        ["F cccd 1, 100 ms gaps", 0x01, 100],
-        ["G cccd 3, no gap", 0x03, 0]
+        ["H address 1B", 1],
+        ["I address 2B", 2],
+        ["J no address", 0],
+        ["K address 16B", 16]
     ];
+    const MAX_HANDSHAKES = 6;
 
     // (Until the handshake is sent TeslaBleManager has its own timeouts. No
     // timer here at the same time: too many at once crash the app.)
     const WRITE_STALL_MS = 30000;
-    // How long to listen once the handshake is written.
-    const LISTEN_MS = 45000;
+    // Ask again after this long without a chunk of a reply...
+    const SILENCE_MS = 10000;
+    // ...or after a reply that was not enough, and then wait this long first.
+    const RESEND_MS = 1000;
     // Between variants: lets the car advertise again.
     const PAUSE_MS = 3000;
     const VERIFIED = "SESSION VERIFIED";
@@ -36,8 +44,12 @@ class TeslaBleTest {
     hidden var mTimer;
     hidden var mVariant;     // index in VARIANTS
     hidden var mActive;      // a variant is running (not pausing or finished)
+    hidden var mResend;      // the timer is for the next handshake
     hidden var mSentMs;      // when the handshake was fully written, or null
-    hidden var mTxStartMs;
+    hidden var mHandshakes;  // sent in this variant
+    hidden var mReplies;     // replies to us, whole or cut off
+    hidden var mLongest;     // most bytes of one
+    hidden var mLongestTag;  // most bytes of its tag
     hidden var mOutcome;
     hidden var mSummary;
 
@@ -85,14 +97,21 @@ class TeslaBleTest {
                 + ". Stay by the car, about 1 min each.");
         }
         mSentMs = null;
-        mTxStartMs = null;
+        mResend = false;
+        mHandshakes = 0;
+        mReplies = 0;
+        mLongest = 0;
+        mLongestTag = 0;
         mOutcome = null;
         mKey.resetSessions();
+        mKey.setAddressLength(v[1]);
         mKey.newRoutingAddress();
+        mBle.setReplyAddress(mKey.routingAddress());
         TeslaLog.begin("BLE test " + v[0]);
         TeslaLog.hold();
+        TeslaLog.gFullRx = true;
         mActive = true;
-        mBle.setLink(v[1], false, v[2]);
+        mBle.setLink(TeslaBleManager.CCCD_NOTIFY, false, 0);
         mBle.connect(mKey.localName());
     }
 
@@ -112,7 +131,17 @@ class TeslaBleTest {
     function onTimer() {
         stopTimer();
         if (mActive) {
-            endVariant(mSentMs != null ? "no session info" : "write stalled");
+            if (mResend) {
+                sendHandshake();
+            } else if (mSentMs == null) {
+                endVariant("write stalled");
+            } else {
+                mBle.handOverPartialReply();
+                if (mActive && !mResend) {
+                    TeslaLog.add("silence");
+                    askAgain();
+                }
+            }
             return;
         }
         writeOut();
@@ -125,58 +154,37 @@ class TeslaBleTest {
     }
 
     hidden function writeOut() {
-        mSummary.add(summarize(VARIANTS[mVariant][0], mOutcome, TeslaLog.held(), mTxStartMs, mSentMs));
+        mSummary.add(summarize(TeslaLog.held()));
         TeslaLog.release();
+        TeslaLog.gFullRx = false;
     }
 
-    // One line from a variant's log entries. "heads": chunks that start a
-    // reply to us (00 xx 32) or one of the car's own messages (00 1f 1a).
-    function summarize(name, outcome, entries, txStartMs, sentMs) {
+    // One line for the variant that just ended, from its log entries.
+    hidden function summarize(entries) {
         var chunks = 0;
-        var replies = 0;
-        var own = 0;
-        var last = null;
         for (var i = 0; i < entries.size(); i++) {
-            var e = entries[i];
-            if (!"rx".equals(e[1])) {
-                continue;
-            }
-            chunks++;
-            last = e[0];
-            var b = e[2];
-            if (b.size() >= 3 && b[0] == 0x00) {
-                if (b[2] == 0x32) {
-                    replies++;
-                } else if (b[1] == 0x1f && b[2] == 0x1a) {
-                    own++;
-                }
+            if (entries[i] instanceof Lang.ByteArray) { // received
+                chunks++;
             }
         }
-        var line = name + ": " + outcome;
-        if (txStartMs != null && sentMs != null) {
-            line += ", tx " + seconds(sentMs - txStartMs) + "s";
-        }
-        line += ", rx " + chunks + " chunks, heads " + replies + " reply " + own + " car";
-        if (last != null && sentMs != null) {
-            line += ", last rx " + seconds(last - sentMs) + "s after tx";
-        }
-        return line;
-    }
-
-    hidden function seconds(ms) {
-        return (ms / 1000.0).format("%.1f");
+        return VARIANTS[mVariant][0] + ": " + mOutcome + ", " + mHandshakes + " handshakes, "
+            + mReplies + " replies, longest " + mLongest + "B, tag " + mLongestTag + "B, rx "
+            + chunks + " chunks";
     }
 
     hidden function finish() {
         mBle.setListener(mController);
         mKey.resetSessions();
+        mKey.loadAddressLength(); // what worked, or what was used before
         TeslaLog.begin("BLE test summary");
         for (var i = 0; i < mSummary.size(); i++) {
             TeslaLog.append(mSummary[i]);
         }
         TeslaLog.save();
         if (mSink != null) {
-            mSink.onResult(true, "Test done. Results are in the log.");
+            var found = VERIFIED.equals(mOutcome);
+            mSink.onResult(found, found ? "It works! Saved. Now try Lock."
+                : "Nothing worked. Details are in the log.");
         }
     }
 
@@ -186,12 +194,31 @@ class TeslaBleTest {
     }
 
     function onBleReady() {
-        if (!mActive) {
-            return;
+        if (mActive) {
+            sendHandshake();
         }
-        mTxStartMs = System.getTimer();
+    }
+
+    hidden function sendHandshake() {
+        mResend = false;
+        mSentMs = null;
+        mHandshakes++;
         arm(WRITE_STALL_MS);
         mBle.send(mKey.buildHandshake(TeslaProto.DOMAIN_VEHICLE_SECURITY));
+    }
+
+    // The last handshake did not get us a session: another one soon, or the end
+    // of the variant.
+    hidden function askAgain() {
+        if (mSentMs == null || mResend) {
+            return; // already being asked
+        }
+        if (mHandshakes < MAX_HANDSHAKES) {
+            mResend = true;
+            arm(RESEND_MS);
+        } else {
+            endVariant(mReplies > 0 ? "incomplete replies" : "no reply");
+        }
     }
 
     function onBleChunkSent() {
@@ -203,30 +230,56 @@ class TeslaBleTest {
     function onBleSent() {
         if (mActive) {
             mSentMs = System.getTimer();
-            arm(LISTEN_MS);
+            arm(SILENCE_MS);
         }
     }
 
     function onBleReplyChunk() {
+        if (mActive && mSentMs != null && !mResend) {
+            arm(SILENCE_MS);
+        }
     }
 
     function onBleMessage(message) {
+        handle(message, false);
+    }
+
+    function onBleTruncated(message) {
+        handle(message, true);
+    }
+
+    hidden function handle(message, truncated) {
         if (!mActive) {
             return;
         }
         try {
-            var routable = TeslaProto.parseRoutable(message);
-            if (!mKey.isForUs(routable)) {
+            var routable = truncated
+                ? TeslaProto.parseTruncated(message) : TeslaProto.parseRoutable(message);
+            if (!mKey.isHandshakeReply(routable)) {
                 return; // the car's own messages
             }
-            if (!routable.hasKey(:sessionInfo)) {
+            mReplies++;
+            if (message.size() > mLongest) {
+                mLongest = message.size();
+            }
+            if (routable.hasKey(:sessionInfoTag) && routable[:sessionInfoTag].size() > mLongestTag) {
+                mLongestTag = routable[:sessionInfoTag].size();
+            }
+            if (!routable.hasKey(:sessionInfo) && !truncated) {
                 TeslaLog.add("reply without session info, fault "
                     + (routable.hasKey(:fault) ? routable[:fault] : 0));
                 return;
             }
             var status = mKey.applySessionInfo(TeslaProto.DOMAIN_VEHICLE_SECURITY, routable);
-            endVariant(status == TeslaKey.SESSION_OK ? VERIFIED
-                : (status == TeslaKey.SESSION_NOT_PAIRED ? "key not on car" : "session info invalid"));
+            if (status == TeslaKey.SESSION_OK) {
+                mKey.storeAddressLength();
+                endVariant(VERIFIED);
+            } else if (status == TeslaKey.SESSION_NOT_PAIRED) {
+                endVariant("key not on car");
+            } else {
+                TeslaLog.add("session invalid" + (truncated ? mController.describeCut(routable) : ""));
+                askAgain();
+            }
         } catch (e) {
             TeslaLog.add("error in reply: " + e.getErrorMessage());
         }

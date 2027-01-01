@@ -66,6 +66,7 @@ class TeslaController {
     // car may have acted on them.
     const HANDSHAKE_SILENCE_MS = 10000;
     const MAX_HANDSHAKE_RETRIES = 3;
+    const INCOMPLETE = "Incomplete reply. Get closer and try again.";
     // When to write out the log after the end, see result().
     const LOG_DELAY_MS = 500;
     // Limit for the whole wait, counted from the end of the write.
@@ -90,6 +91,7 @@ class TeslaController {
     hidden var mTtl;        // validity of the commands we sign, in seconds
     hidden var mSentMs;     // when our last message was fully written, or null
     hidden var mHandshakes; // repeats of the handshake on this connection
+    hidden var mIncomplete; // a reply to our last request was cut off
     hidden var mPairWaiting;
     hidden var mRejectedReply; // an encrypted reply failed verification
     hidden var mReplyTimer;
@@ -103,6 +105,7 @@ class TeslaController {
         mTtl = TeslaKey.COMMAND_TTL;
         mSentMs = null;
         mHandshakes = 0;
+        mIncomplete = false;
         mAttempts = 0;
         mPairWaiting = false;
         mRejectedReply = false;
@@ -147,6 +150,7 @@ class TeslaController {
         mState = STATE_CONNECTING;
         mKey.resetSessions();
         mKey.newRoutingAddress();
+        mBle.setReplyAddress(mKey.routingAddress());
         report("Searching for vehicle...");
         if (isPairing()) {
             // The add-key request is known to work exactly like this.
@@ -225,6 +229,7 @@ class TeslaController {
         // stays in memory: writing it while chunks arrive could lose some.
         TeslaLog.hold();
         mHandshakes = 0;
+        mIncomplete = false;
         if (isPairing()) {
             report("Tap your key card on the console, then confirm on screen.");
             var role = (mIntent == INTENT_PAIR_OWNER)
@@ -237,7 +242,6 @@ class TeslaController {
     }
 
     hidden function sendHandshake() {
-        mBle.dropPartialReply();
         transmit(mKey.buildHandshake(mDomain), STATE_WAIT_SESSION);
     }
 
@@ -246,6 +250,7 @@ class TeslaController {
     hidden function transmit(message, state) {
         mSentMs = null;
         mState = state;
+        clearRetryTimer(); // or it would send this a second time
         armReplyTimerFor(WRITE_STALL_MS);
         mBle.send(message);
     }
@@ -262,7 +267,7 @@ class TeslaController {
                 return;
             }
             var routable = TeslaProto.parseRoutable(message);
-            if (!mKey.isForUs(routable)
+            if (!(mState == STATE_WAIT_SESSION ? mKey.isHandshakeReply(routable) : mKey.isForUs(routable))
                     || (routable.hasKey(:fromDomain) && routable[:fromDomain] != mDomain)) {
                 TeslaLog.add("rx not for us");
                 return;
@@ -283,6 +288,33 @@ class TeslaController {
             // Logged, not shown: the reply timer still ends the attempt.
             TeslaLog.add("error in reply: " + e.getErrorMessage());
             return;
+        }
+    }
+
+    // The start of a reply to us whose end was lost. It can open a session (if
+    // enough of its tag arrived, see TeslaKey.verifyInfo) or tell us that the
+    // car refused, but never that a command worked.
+    function onBleTruncated(message) {
+        if (!isWaiting()) {
+            return;
+        }
+        try {
+            var routable = TeslaProto.parseTruncated(message);
+            if (!(mState == STATE_WAIT_SESSION ? mKey.isHandshakeReply(routable) : mKey.isForUs(routable))
+                    || (routable.hasKey(:fromDomain) && routable[:fromDomain] != mDomain)) {
+                TeslaLog.add("rx not for us");
+                return;
+            }
+            if (mState == STATE_WAIT_SESSION) {
+                handleSessionResponse(routable);
+            } else if (routable.hasKey(:fault) && routable[:fault] != 0
+                    && !routable.hasKey(:gcmResponse)) {
+                handleCommandResponse(routable);
+            } else if (!routable.hasKey(:sessionInfo)) {
+                mIncomplete = true;
+            }
+        } catch (e) {
+            TeslaLog.add("error in reply: " + e.getErrorMessage());
         }
     }
 
@@ -339,12 +371,18 @@ class TeslaController {
             failOrRetryHandshake(routable[:fault]);
             return;
         }
-        if (!routable.hasKey(:sessionInfo)) {
+        var truncated = routable.hasKey(:truncated);
+        if (!routable.hasKey(:sessionInfo) && !truncated) {
             return; // not the handshake reply; keep waiting
         }
         var status = mKey.applySessionInfo(mDomain, routable);
         TeslaLog.add("session " + (status == TeslaKey.SESSION_OK ? "ok"
-            : (status == TeslaKey.SESSION_NOT_PAIRED ? "key not on car" : "invalid")));
+            : (status == TeslaKey.SESSION_NOT_PAIRED ? "key not on car" : "invalid"))
+            + (truncated ? describeCut(routable) : ""));
+        if (truncated && status == TeslaKey.SESSION_INVALID) {
+            handshakeIncomplete();
+            return;
+        }
         if (status == TeslaKey.SESSION_OK) {
             backdateClock();
         }
@@ -367,8 +405,31 @@ class TeslaController {
             return;
         }
         clearReplyTimer();
+        mIncomplete = false;
         report(intentName() + "...");
         sendCommand();
+    }
+
+    // What arrived of a cut-off reply, for the log.
+    function describeCut(routable) {
+        return ", cut off: session info " + (routable.hasKey(:sessionInfo) ? "complete" : "incomplete")
+            + ", tag " + (routable.hasKey(:sessionInfoTag) ? routable[:sessionInfoTag].size() : 0) + "B";
+    }
+
+    // Too little of the session info arrived. Ask again: how much gets through
+    // varies.
+    hidden function handshakeIncomplete() {
+        mIncomplete = true;
+        if (mSentMs == null || mRetryTimer != null) {
+            return; // already asking again
+        }
+        if (mHandshakes < MAX_HANDSHAKE_RETRIES) {
+            mHandshakes++;
+            TeslaLog.add("handshake again (" + mHandshakes + ")");
+            scheduleRetry();
+        } else {
+            result(false, INCOMPLETE);
+        }
     }
 
     hidden function backdateClock() {
@@ -396,6 +457,7 @@ class TeslaController {
             return;
         }
         mAttempts++;
+        mIncomplete = false;
         mRejectedReply = false; // late replies to an earlier attempt don't count
         transmit(cmd, STATE_WAIT_RESULT);
     }
@@ -516,7 +578,7 @@ class TeslaController {
     }
 
     function onRetryTimer() {
-        mRetryTimer = null;
+        clearRetryTimer();
         if (mState == STATE_WAIT_SESSION) {
             sendHandshake();
         } else if (mState == STATE_WAIT_RESULT) {
@@ -601,6 +663,9 @@ class TeslaController {
             return;
         }
         var ms = replyWaitMs(System.getTimer() - mSentMs);
+        if (mState == STATE_WAIT_SESSION && ms > HANDSHAKE_SILENCE_MS) {
+            ms = HANDSHAKE_SILENCE_MS; // the rest is probably lost: ask again
+        }
         if (ms > 0) {
             armReplyTimerFor(ms);
         } else {
@@ -668,6 +733,12 @@ class TeslaController {
 
     function onReplyTimeout() {
         clearReplyTimer();
+        if (isWaiting() && mSentMs != null) {
+            mBle.handOverPartialReply();
+            if (!isWaiting() || mReplyTimer != null || mRetryTimer != null) {
+                return; // that was enough to go on with
+            }
+        }
         if (mState == STATE_WAIT_PAIR && mPairWaiting) {
             result(false, "Timed out waiting for key card.");
         } else if (mSentMs == null) {
@@ -679,13 +750,15 @@ class TeslaController {
             sendHandshake();
         } else if (mState == STATE_WAIT_RESULT) {
             // The car may have acted even though no reply arrived.
-            if (mRejectedReply) {
+            if (mIncomplete) {
+                result(false, "Incomplete reply. " + intentName() + " may have worked.");
+            } else if (mRejectedReply) {
                 result(false, "Reply failed verification. " + intentName() + " may have worked.");
             } else {
                 result(false, "No reply. " + intentName() + " may have worked.");
             }
         } else {
-            result(false, "No response from vehicle");
+            result(false, mIncomplete ? INCOMPLETE : "No response from vehicle");
         }
     }
 

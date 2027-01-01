@@ -400,7 +400,9 @@ sideload it from the Connect IQ simulator / VS Code extension.
   storage; it is never transmitted.
 - Commands are bound to the VIN, epoch, counter and an expiry time, preventing
   replay and relay beyond a short window.
-- Session-info responses from the car are integrity-checked before use.
+- Session-info responses from the car are integrity-checked before use. If
+  Bluetooth loses the end of one, it is accepted only when all the session
+  info and at least 8 bytes of its 32-byte tag arrived and match.
 - Never commit your `certs/` developer keys (see `.gitignore`).
 
 ### Does using HMAC instead of AES-GCM weaken security?
@@ -434,7 +436,8 @@ sideload it from the Connect IQ simulator / VS Code extension.
   (with a lockout). The PIN is stored in the app settings on the watch and in
   Garmin Connect, not in a secure element.
 - **Debug log.** *Debug log* in the menu lists the steps of the last tries
-  (signal strengths, sizes, status codes; never keys or the VIN). SELECT
-  clears it.
+  (signal strengths, sizes, status codes; never the watch's keys or the VIN).
+  SELECT clears it. *BLE test* tries the handshake (never a command) in four
+  ways and keeps the one that works.
 - **Revocation.** If the watch is lost, remove its key in the Tesla app
   (Controls → Locks → Keys), exactly as for a lost phone key.

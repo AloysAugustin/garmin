@@ -23,7 +23,9 @@ class FakeBle {
     function setLink(cccd, withResponse, gapMs) {
         links.add([cccd, withResponse, gapMs]);
     }
-    function dropPartialReply() {
+    function setReplyAddress(address) {
+    }
+    function handOverPartialReply() {
     }
     function connect(name) {
         connects++;
@@ -92,22 +94,30 @@ module SlowLinkTests {
         return msg;
     }
 
-    // The car's answer to a handshake: session info signed for its uuid.
+    // The car's answer to a handshake: session info signed for its uuid. Same
+    // fields, order and sizes as the real car's (175 bytes for a 16-byte
+    // address): address, source, session info, tag, request uuid.
     function sessionReply(handshake) {
         var info = []b;
         info.addAll(Pb.fieldVarint(1, 7));
         info.addAll(Pb.fieldBytes(2, hex(CryptoTests.VEHICLE_PUB)));
         info.addAll(Pb.fieldBytes(3, hex(CryptoTests.EPOCH)));
         info.addAll(Pb.fieldFixed32(4, CLOCK));
-        var signed = TeslaCrypto.sessionInfoMetadata(TeslaCrypto.strBytes(CryptoTests.VIN),
-            Pb.firstBytes(Pb.decode(handshake), 51));
+        var request = Pb.decode(handshake);
+        var uuid = Pb.firstBytes(request, 51);
+        var signed = TeslaCrypto.sessionInfoMetadata(TeslaCrypto.strBytes(CryptoTests.VIN), uuid);
         signed.addAll(info);
         var tag = TeslaCrypto.hmacSha256(
             TeslaCrypto.sessionInfoKey(hex(CryptoTests.SHARED_K)), signed);
-        var rest = []b;
-        rest.addAll(Pb.fieldBytes(13, Pb.fieldBytes(6, Pb.fieldBytes(1, tag))));
-        rest.addAll(Pb.fieldBytes(15, info));
-        return reply(rest);
+        var msg = []b;
+        if (request.hasKey(7)) {
+            msg.addAll(Pb.fieldBytes(6, Pb.firstBytes(request, 7)));
+        }
+        msg.addAll(Pb.fieldBytes(7, Pb.fieldVarint(1, TeslaProto.DOMAIN_VEHICLE_SECURITY)));
+        msg.addAll(Pb.fieldBytes(15, info));
+        msg.addAll(Pb.fieldBytes(13, Pb.fieldBytes(6, Pb.fieldBytes(1, tag))));
+        msg.addAll(Pb.fieldBytes(50, uuid));
+        return msg;
     }
 
     function faultReply(fault) {
@@ -120,6 +130,12 @@ module SlowLinkTests {
     function expiresAt(command) {
         var sig = Pb.decode(Pb.firstBytes(Pb.decode(command), 13));
         return Pb.firstInt(Pb.decode(Pb.firstBytes(sig, 8)), 3).toNumber();
+    }
+
+    function newFramer() {
+        var f = new TeslaFramer();
+        f.setAddress(hex(CryptoTests.ROUTING_ADDR));
+        return f;
     }
 
     // Push `all` through the framer, `gapMs` apart.
@@ -139,7 +155,7 @@ module SlowLinkTests {
         logger.debug("handshake reply: " + message.size() + "B, " + all.size() + " chunks");
         var gaps = [3500, 5000, 29000];
         for (var g = 0; g < gaps.size(); g++) {
-            var got = pushAll(new TeslaFramer(), all, 1000, gaps[g]);
+            var got = pushAll(newFramer(), all, 1000, gaps[g]);
             Test.assertEqualMessage(got.size(), 1, "lost at a gap of " + gaps[g]);
             Test.assertEqual(TeslaCrypto.toHex(got[0][0]), TeslaCrypto.toHex(message));
             Test.assertEqualMessage(got[0][1], 1000, "not dated from the first chunk");
@@ -152,22 +168,24 @@ module SlowLinkTests {
         var message = reply([0x52, 0x02, 0x10, 0x01]b);
         var all = chunks(message);
 
-        // More than 30 s of silence: the partial message is dropped.
-        var f = new TeslaFramer();
+        // More than 30 s of silence: the partial reply is not continued.
+        var f = newFramer();
         f.push(all[0], 0);
-        var got = pushAll(f, all, 30001, 100);
+        var got = f.push([0x55, 0x66]b, 30001);
         Test.assertEqual(got.size(), 1);
-        Test.assertEqual(got[0][1], 30001);
+        Test.assertMessage(got[0][2], "not marked as truncated");
+        Test.assertEqual(got[0][0].size(), 18);
+        Test.assertEqual(got[0][1], 0);
 
         // A new connection drops it too.
-        f = new TeslaFramer();
+        f = newFramer();
         f.push(all[0], 0);
         f.reset("new connection");
         Test.assert(!f.replyInProgress());
         Test.assertEqual(pushAll(f, all, 100, 100).size(), 1);
 
         // An impossible length is dropped, and the next message still works.
-        f = new TeslaFramer();
+        f = newFramer();
         Test.assertEqual(f.push([0x04, 0x01, 0x32, 0x00]b, 0).size(), 0);
         Test.assertEqual(pushAll(f, all, 100, 100).size(), 1);
         return true;
@@ -182,7 +200,7 @@ module SlowLinkTests {
         chatter[0] = 0x1a;
         var own = chunks(chatter);
 
-        var f = new TeslaFramer();
+        var f = newFramer();
         f.push(own[0], 0);
         Test.assertMessage(!f.replyInProgress(), "car's own message counted");
         Test.assertEqual(f.push(own[1], 4000).size(), 1);

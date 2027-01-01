@@ -154,6 +154,50 @@ module Pb {
         return fields;
     }
 
+    // For a message that may be cut off: the first length-delimited value of a
+    // field as [declared length, the bytes that are there], or null if the
+    // field or its length is missing. decode() leaves such a field out.
+    function cutBytes(buf, fieldNum) {
+        var pos = 0;
+        while (pos < buf.size()) {
+            var r = readVarint(buf, pos);
+            pos = r[1];
+            if ((buf[pos - 1] & 0x80) != 0) {
+                return null; // cut inside the key
+            }
+            var key = r[0].toNumber();
+            var wire = key & 0x7;
+            if (wire == WIRE_FIXED32) {
+                pos += 4;
+            } else if (wire == WIRE_FIXED64) {
+                pos += 8;
+            } else if (wire == WIRE_VARINT || wire == WIRE_LEN) {
+                if (pos >= buf.size()) {
+                    return null;
+                }
+                r = readVarint(buf, pos);
+                pos = r[1];
+                if ((buf[pos - 1] & 0x80) != 0) {
+                    return null; // cut inside the value or length
+                }
+                if (wire == WIRE_LEN) {
+                    var len = r[0].toNumber();
+                    if (len < 0) {
+                        return null;
+                    }
+                    var end = len < buf.size() - pos ? pos + len : buf.size();
+                    if ((key >> 3) == fieldNum) {
+                        return [len, buf.slice(pos, end)];
+                    }
+                    pos = end;
+                }
+            } else {
+                return null;
+            }
+        }
+        return null;
+    }
+
     // Convenience: first length-delimited (ByteArray) value for a field, or null.
     function firstBytes(fields, fieldNum) {
         if (fields.hasKey(fieldNum)) {

@@ -65,6 +65,11 @@ module TeslaProto {
         return Pb.fieldBytes(2, addr);
     }
 
+    // from_destination = 7, left out if we use no address.
+    function fromDestination(addr) {
+        return addr.size() == 0 ? []b : Pb.fieldBytes(7, destRouting(addr));
+    }
+
     // The session-info handshake request.
     //
     // The vehicle authenticates its reply with TAG_CHALLENGE = this message's
@@ -77,7 +82,7 @@ module TeslaProto {
 
         var msg = []b;
         msg.addAll(Pb.fieldBytes(6, destDomain(domain)));      // to_destination
-        msg.addAll(Pb.fieldBytes(7, destRouting(routingAddr))); // from_destination
+        msg.addAll(fromDestination(routingAddr));               // from_destination
         msg.addAll(Pb.fieldBytes(14, sir));                     // session_info_request
         msg.addAll(Pb.fieldBytes(51, uuid));                    // uuid
         return msg;
@@ -106,7 +111,7 @@ module TeslaProto {
 
         var msg = []b;
         msg.addAll(Pb.fieldBytes(6, destDomain(domain)));       // to_destination
-        msg.addAll(Pb.fieldBytes(7, destRouting(routingAddr))); // from_destination
+        msg.addAll(fromDestination(routingAddr));               // from_destination
         msg.addAll(Pb.fieldBytes(10, plaintext));               // protobuf_message_as_bytes
         msg.addAll(Pb.fieldBytes(13, sigData));                 // signature_data
         msg.addAll(Pb.fieldBytes(51, uuid));                    // uuid
@@ -135,7 +140,7 @@ module TeslaProto {
 
         var msg = []b;
         msg.addAll(Pb.fieldBytes(6, destDomain(domain)));       // to_destination
-        msg.addAll(Pb.fieldBytes(7, destRouting(routingAddr))); // from_destination
+        msg.addAll(fromDestination(routingAddr));               // from_destination
         msg.addAll(Pb.fieldBytes(10, ciphertext));              // protobuf_message_as_bytes
         msg.addAll(Pb.fieldBytes(13, sigData));                 // signature_data
         msg.addAll(Pb.fieldBytes(51, uuid));                    // uuid
@@ -230,6 +235,7 @@ module TeslaProto {
     //   :fault (Number MessageFault_E), :operationStatus (Number),
     //   :payload (ByteArray, the plaintext protobuf_message_as_bytes),
     //   :toAddress (ByteArray, to_destination.routing_address),
+    //   :toDomain (Number, to_destination.domain; the car's broadcasts),
     //   :fromDomain (Number, from_destination.domain),
     //   :requestUuid (ByteArray), :flags (Number),
     //   :gcmResponse ({:nonce, :counter, :tag}: AES_GCM_Response_data, present
@@ -241,9 +247,14 @@ module TeslaProto {
         // to_destination (6) -> routing_address (2)
         var to = Pb.firstBytes(f, 6);
         if (to != null) {
-            var addr = Pb.firstBytes(Pb.decode(to), 2);
+            var dest = Pb.decode(to);
+            var addr = Pb.firstBytes(dest, 2);
             if (addr != null) {
                 result[:toAddress] = addr;
+            }
+            var toDomain = Pb.firstInt(dest, 1);
+            if (toDomain != null) {
+                result[:toDomain] = toDomain.toNumber();
             }
         }
 
@@ -315,6 +326,25 @@ module TeslaProto {
             }
         }
 
+        return result;
+    }
+
+    // Parse the start of a RoutableMessage whose end was lost. Same as
+    // parseRoutable for the fields that are complete, plus :truncated => true
+    // and, in :sessionInfoTag, the part of the 32-byte tag that arrived.
+    // :sessionInfo is only there if all of it arrived.
+    function parseTruncated(bytes) {
+        var result = parseRoutable(bytes);
+        result[:truncated] = true;
+        if (!result.hasKey(:sessionInfoTag)) {
+            // signature_data (13) -> session_info_tag (6) -> tag (1)
+            var cut = Pb.cutBytes(bytes, 13);
+            cut = cut == null ? null : Pb.cutBytes(cut[1], 6);
+            cut = cut == null ? null : Pb.cutBytes(cut[1], 1);
+            if (cut != null && cut[0] == TeslaCrypto.SESSION_TAG_SIZE) {
+                result[:sessionInfoTag] = cut[1];
+            }
+        }
         return result;
     }
 
