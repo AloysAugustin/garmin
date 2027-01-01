@@ -1,4 +1,5 @@
 using Toybox.Timer;
+using Toybox.System;
 using Toybox.Lang;
 
 // TeslaController orchestrates a complete operation (a command or a pairing
@@ -56,9 +57,14 @@ class TeslaController {
     const GENERIC_UNAUTHORIZED = 6;
     const GENERIC_NOT_ALLOWED_OVER_TRANSPORT = 7;
 
-    // Replies can arrive at about 20 bytes per second, so a handshake answer
-    // alone may take 10 s or more.
+    // How long to wait for a reply once our message is fully written, and again
+    // after each chunk of it: on an Instinct 2 a handshake answer (~9 chunks,
+    // 3.5-5 s apart) takes 30-45 s.
     const REPLY_TIMEOUT_MS = 40000;
+    // Limit for the whole wait, counted from the end of the write.
+    const REPLY_CAP_MS = 120000;
+    // Longest wait for one chunk to be written (normally ~2.3 s).
+    const WRITE_STALL_MS = 30000;
     // After VCSEC says it is waiting for the NFC card tap, give the user time
     // to tap the card and confirm on the touchscreen.
     const PAIR_TAP_TIMEOUT_MS = 60000;
@@ -74,6 +80,8 @@ class TeslaController {
     hidden var mIntent;
     hidden var mDomain;
     hidden var mAttempts;
+    hidden var mTtl;        // validity of the commands we sign, in seconds
+    hidden var mSentMs;     // when our last message was fully written, or null
     hidden var mPairWaiting;
     hidden var mRejectedReply; // an encrypted reply failed verification
     hidden var mReplyTimer;
@@ -83,6 +91,8 @@ class TeslaController {
         mKey = key;
         mBle = new TeslaBleManager(self);
         mState = STATE_IDLE;
+        mTtl = TeslaKey.COMMAND_TTL;
+        mSentMs = null;
         mAttempts = 0;
         mPairWaiting = false;
         mRejectedReply = false;
@@ -114,6 +124,7 @@ class TeslaController {
         mIntent = intent;
         TeslaLog.begin(intentName() + (mKey.encrypts() ? " (GCM)" : ""));
         mDomain = TeslaProto.DOMAIN_VEHICLE_SECURITY;
+        mTtl = TeslaKey.COMMAND_TTL;
         mAttempts = 0;
         mPairWaiting = false;
         mRejectedReply = false;
@@ -191,15 +202,20 @@ class TeslaController {
             report("Tap your key card on the console, then confirm on screen.");
             var role = (mIntent == INTENT_PAIR_OWNER)
                 ? TeslaProto.ROLE_OWNER : TeslaProto.ROLE_DRIVER;
-            mBle.send(mKey.buildAddKey(role));
-            mState = STATE_WAIT_PAIR;
-            armReplyTimerFor(PAIR_TAP_TIMEOUT_MS);
+            transmit(mKey.buildAddKey(role), STATE_WAIT_PAIR);
         } else {
             report("Authenticating...");
-            mBle.send(mKey.buildHandshake(mDomain));
-            mState = STATE_WAIT_SESSION;
-            armReplyTimer();
+            transmit(mKey.buildHandshake(mDomain), STATE_WAIT_SESSION);
         }
+    }
+
+    // Send a message and wait for its reply in `state`. Until it is written
+    // only a stalled write ends the wait; onBleSent starts the reply timer.
+    hidden function transmit(message, state) {
+        mSentMs = null;
+        mState = state;
+        armReplyTimerFor(WRITE_STALL_MS);
+        mBle.send(message);
     }
 
     function onBleMessage(message) {
@@ -298,10 +314,7 @@ class TeslaController {
         TeslaLog.add("session " + (status == TeslaKey.SESSION_OK ? "ok"
             : (status == TeslaKey.SESSION_NOT_PAIRED ? "key not on car" : "invalid")));
         if (status == TeslaKey.SESSION_OK) {
-            var shift = mKey.backdateClock(mDomain, mBle.lastMessageStartedAt());
-            if (shift > 0) {
-                TeslaLog.add("car clock from first chunk, -" + shift + "ms");
-            }
+            backdateClock();
         }
         if (status != TeslaKey.SESSION_OK) {
             // Possibly another Tesla: only its beacon was visible.
@@ -326,6 +339,13 @@ class TeslaController {
         sendCommand();
     }
 
+    hidden function backdateClock() {
+        var shift = mKey.backdateClock(mDomain, mBle.lastMessageStartedAt());
+        if (shift > 0) {
+            TeslaLog.add("car clock from first chunk, -" + shift + "ms");
+        }
+    }
+
     hidden function failOrRetryHandshake(fault) {
         if (isTransient(fault) && mAttempts < MAX_ATTEMPTS) {
             mAttempts++;
@@ -338,16 +358,14 @@ class TeslaController {
 
     hidden function sendCommand() {
         var payload = payloadForIntent();
-        var cmd = mKey.buildCommand(mDomain, payload);
+        var cmd = mKey.buildCommand(mDomain, payload, mTtl);
         if (cmd == null) {
             result(false, "No session");
             return;
         }
         mAttempts++;
         mRejectedReply = false; // late replies to an earlier attempt don't count
-        mBle.send(cmd);
-        mState = STATE_WAIT_RESULT;
-        armReplyTimer();
+        transmit(cmd, STATE_WAIT_RESULT);
     }
 
     // VCSEC can send up to three replies to one command (protocol.md
@@ -358,18 +376,26 @@ class TeslaController {
         var hasInfo = routable.hasKey(:sessionInfo);
         if (hasInfo) {
             // The car attaches fresh session info when it suspects a desync.
-            mKey.refreshFromResponse(mDomain, routable);
+            if (mKey.refreshFromResponse(mDomain, routable)) {
+                TeslaLog.add("session refreshed");
+                backdateClock();
+            }
         }
 
         var fault = routable.hasKey(:fault) ? routable[:fault] : 0;
         if (fault != 0) {
             TeslaLog.add("command fault " + fault);
-        }
-        if (fault != 0) {
             if (fault == FAULT_RESPONSE_MTU_EXCEEDED) {
                 result(true, intentName() + " sent");
+            } else if (fault == FAULT_TIME_TO_LIVE_TOO_LONG && mTtl <= TeslaKey.COMMAND_TTL_SHORT) {
+                // Already shortened: the same command would be refused again.
+                result(false, faultMessage(fault));
             } else if (isRetryable(fault) && mAttempts < MAX_ATTEMPTS) {
                 report("Retrying...");
+                if (fault == FAULT_TIME_TO_LIVE_TOO_LONG) {
+                    mTtl = TeslaKey.COMMAND_TTL_SHORT;
+                    TeslaLog.add("shorter ttl " + mTtl + "s");
+                }
                 if (isTransient(fault)) {
                     scheduleRetry();
                 } else {
@@ -457,8 +483,7 @@ class TeslaController {
     function onRetryTimer() {
         mRetryTimer = null;
         if (mState == STATE_WAIT_SESSION) {
-            mBle.send(mKey.buildHandshake(mDomain));
-            armReplyTimer();
+            transmit(mKey.buildHandshake(mDomain), STATE_WAIT_SESSION);
         } else if (mState == STATE_WAIT_RESULT) {
             sendCommand();
         }
@@ -484,6 +509,12 @@ class TeslaController {
         }
         if (fault == FAULT_BUSY || fault == FAULT_TIMEOUT || fault == FAULT_INTERNAL) {
             return "Vehicle busy. Try again.";
+        }
+        if (fault == FAULT_TIME_EXPIRED) {
+            return "Bluetooth too slow: the command expired. Get closer.";
+        }
+        if (fault == FAULT_TIME_TO_LIVE_TOO_LONG) {
+            return "Car refused how long the command is valid.";
         }
         return "Vehicle rejected command (fault " + fault + ")";
     }
@@ -512,9 +543,47 @@ class TeslaController {
     // wait for one either): the car now waits for the key card and the
     // touchscreen, so we are done.
     function onBleSent() {
+        mSentMs = System.getTimer();
         if (mState == STATE_WAIT_PAIR) {
             result(true, "Request sent. Tap your key card on the console, then confirm on the car screen.");
+        } else if (isWaiting()) {
+            armReplyTimerFor(replyWaitMs(0));
         }
+    }
+
+    // One chunk of our message was written, more follow.
+    function onBleChunkSent() {
+        if (mState == STATE_WAIT_PAIR || isWaiting()) {
+            armReplyTimerFor(WRITE_STALL_MS);
+        }
+    }
+
+    // A chunk of an unfinished reply to us arrived: give the rest time.
+    function onBleReplyChunk() {
+        if (!isWaiting() || mSentMs == null || mReplyTimer == null) {
+            return;
+        }
+        var ms = replyWaitMs(System.getTimer() - mSentMs);
+        if (ms > 0) {
+            armReplyTimerFor(ms);
+        } else {
+            clearReplyTimer();
+            onReplyTimeout();
+        }
+    }
+
+    hidden function isWaiting() {
+        return mState == STATE_WAIT_SESSION || mState == STATE_WAIT_RESULT;
+    }
+
+    // How much longer to wait for a reply, `sinceSentMs` after our message was
+    // written: REPLY_TIMEOUT_MS, within REPLY_CAP_MS overall.
+    function replyWaitMs(sinceSentMs) {
+        var left = REPLY_CAP_MS - sinceSentMs;
+        if (left < 0) {
+            return 0;
+        }
+        return left < REPLY_TIMEOUT_MS ? left : REPLY_TIMEOUT_MS;
     }
 
     // A Tesla was picked and is being connected.
@@ -527,8 +596,8 @@ class TeslaController {
             // Unexpected drop.
             clearReplyTimer();
             if (mState == STATE_WAIT_PAIR) {
-                // Pairing often drops the link after the request; treat as sent.
-                result(true, "Request sent. Tap your key card on the console.");
+                // onBleSent ends pairing, so the request was not fully written.
+                result(false, "Disconnected before the request was sent. Try again.");
             } else {
                 result(false, "Disconnected");
             }
@@ -539,11 +608,13 @@ class TeslaController {
         result(false, msg);
     }
 
-    // --- Timers / reporting -------------------------------------------------
-
-    hidden function armReplyTimer() {
-        armReplyTimerFor(REPLY_TIMEOUT_MS);
+    // Test hook: replace the BLE layer (the simulator has none).
+    (:debug)
+    function setTestBle(ble) {
+        mBle = ble;
     }
+
+    // --- Timers / reporting -------------------------------------------------
 
     hidden function armReplyTimerFor(ms) {
         clearReplyTimer();
@@ -560,14 +631,11 @@ class TeslaController {
 
     function onReplyTimeout() {
         mReplyTimer = null;
-        if (mState == STATE_WAIT_PAIR) {
-            if (mPairWaiting) {
-                result(false, "Timed out waiting for key card.");
-            } else {
-                // Some firmware never answers the raw add-key request (the
-                // reference client does not wait for a reply either).
-                result(true, "Request sent. Tap your key card on the console, then confirm on screen.");
-            }
+        if (mState == STATE_WAIT_PAIR && mPairWaiting) {
+            result(false, "Timed out waiting for key card.");
+        } else if (mSentMs == null) {
+            // Not fully written, so the car cannot have acted on it.
+            result(false, "Bluetooth stalled while sending. Get closer and try again.");
         } else if (mState == STATE_WAIT_RESULT) {
             // The car may have acted even though no reply arrived.
             if (mRejectedReply) {

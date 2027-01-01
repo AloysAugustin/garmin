@@ -256,7 +256,8 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
 - `minApiLevel` is **3.1.0** (was 3.3.0 for no recorded reason): that adds
   vívoactive 3 Music/LTE, FR 645 Music and D2 Air, whose last firmware is
   API 3.1–3.2 but has every API used. Tests pass on vívoactive 3 Music.
-- Unit tests: 32 (incl. beacon `AdvTests`, SDK 9.3.1) pass on instinct2,
+- Unit tests: 41 (incl. `SlowLinkTests`) pass on instinct2 (2027-01-01);
+  34 on instinct2, fenix7 and venu3; 32 (incl. beacon `AdvTests`, SDK 9.3.1) pass on instinct2,
   fenix7 and venu3; 29 (incl. Drive) on instinct2, venu3 and vivoactive3m;
   25 (since AES-GCM) on instinct2, fenix7 and venu3 (23 of
   them also on instinct2x, venusq2m and vivoactive3m); the earlier 15 also on fr55, instinctcrossover,
@@ -292,6 +293,23 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
   screenshots, temporarily hard-code `DriveGuard.property` in a demo build
   and revert it (never commit that).
 
+## The real BLE link is very slow (Instinct 2 log, 2027-01-01)
+
+- Subscribing took 6 s, writing 2.3 s per 20-byte chunk (112-byte handshake:
+  13.6 s), and received chunks came 3.5-5 s apart. So a handshake reply
+  (156 B, 8 chunks) takes ~30-40 s and a signed command (180 B, 10 chunks)
+  ~23 s to write. Never assume 1 s per chunk.
+- `TeslaFramer` keeps a partial message for 30 s without a chunk (it was 3 s,
+  which threw away the start of every reply). `TeslaController` starts the
+  reply timer when the write is finished, restarts it for each chunk of a
+  reply to us (first payload byte 0x32; the car's own 31-byte messages start
+  with 0x1a), 120 s at most; a write may stall for 30 s.
+- Commands are valid 60 s (`COMMAND_TTL`), 30 s after a
+  TIME_TO_LIVE_TOO_LONG fault. The car's clock is dated from the first chunk
+  of the session info, up to 60 s back.
+- `source/tests/SlowLinkTests.mc` has a fake BLE layer and a fake car that
+  answers a whole Lock: use it to test the controller without a radio.
+
 ## Reading logs from a real watch
 
 - The menu's *Debug log* (`TeslaLog`) is kept in app Storage and also printed
@@ -299,7 +317,11 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
   `GARMIN/APPS/LOGS/<prg name>.TXT` **only if that file already exists**:
   create an empty `TeslaKey-instinct2.TXT` there over USB, run the app,
   reconnect USB and read it. Crashes are described in
-  `GARMIN/APPS/LOGS/CIQ_LOG.YML`.
+  `GARMIN/APPS/LOGS/CIQ_LOG.YML`. The owner reads logs over USB; the
+  on-watch log screen is slow.
+- Lines: `w 20B 2310ms, 4 left` (a chunk written), `rx 20B 009c32` (a chunk
+  received: size, first 3 bytes), `msg 156B [6,7,13,15]` (a complete message),
+  `rx reset, lost 20B: reason`.
 
 ## UI / layout notes (checked in the simulator 2026-10-26)
 

@@ -36,9 +36,11 @@ module KeyTests {
         var t = sess[:timerMs];
         Test.assertEqual(k.backdateClock(domain, t - 4000), 4000);
         Test.assertEqual(sess[:timerMs], t - 4000);
-        // Capped at 10 s; never moves forward; no start time: no change.
+        // A reply that took 45 s; capped at 60 s; never moves forward; no start time: no change.
         sess[:timerMs] = t;
-        Test.assertEqual(k.backdateClock(domain, t - 60000), 10000);
+        Test.assertEqual(k.backdateClock(domain, t - 45000), 45000);
+        sess[:timerMs] = t;
+        Test.assertEqual(k.backdateClock(domain, t - 90000), 60000);
         sess[:timerMs] = t;
         Test.assertEqual(k.backdateClock(domain, t + 500), 0);
         Test.assertEqual(k.backdateClock(domain, null), 0);

@@ -16,7 +16,13 @@ class TeslaKey {
     const STORE_VIN = "vin";
 
     // How far in the future (vehicle seconds) a command is valid.
-    const COMMAND_TTL = 30;
+    // On an Instinct 2 a command takes ~25-30 s just to write (~2.3 s per
+    // 20-byte chunk), and it has to be valid when the last chunk arrives.
+    const COMMAND_TTL = 60;
+    // Used instead if the car answers TIME_TO_LIVE_TOO_LONG.
+    const COMMAND_TTL_SHORT = 30;
+    // Longest time a reply may have taken to arrive, see backdateClock().
+    const MAX_BACKDATE_MS = 60000;
 
     // applySessionInfo() results.
     enum {
@@ -167,10 +173,11 @@ class TeslaKey {
     }
 
     // The car read its clock when it started sending the session info, but on
-    // a watch the last 20-byte chunk can arrive ~1 s per chunk later. Date the
-    // clock from the first chunk (`startedMs`, System.getTimer() time), or
-    // every command expires that much early. Capped at 10 s because the BLE
-    // framing is not authenticated.
+    // a watch the last 20-byte chunk can arrive 30-45 s later (3.5-5 s per
+    // chunk on an Instinct 2). Date the clock from the first chunk
+    // (`startedMs`, System.getTimer() time), or every command expires that
+    // much early. Capped because the BLE framing is not authenticated: a relay
+    // faking an early start could stretch a command's validity by the cap.
     function backdateClock(domain, startedMs) {
         if (!hasSession(domain) || startedMs == null) {
             return 0;
@@ -180,8 +187,8 @@ class TeslaKey {
         if (shift <= 0) {
             return 0;
         }
-        if (shift > 10000) {
-            shift = 10000;
+        if (shift > MAX_BACKDATE_MS) {
+            shift = MAX_BACKDATE_MS;
         }
         sess[:timerMs] = sess[:timerMs] - shift;
         return shift;
@@ -301,16 +308,17 @@ class TeslaKey {
         return sess[:clockTime] + (elapsedMs / 1000);
     }
 
-    // Wrap a plaintext command payload P for `domain` into a signed
+    // Wrap a plaintext command payload P for `domain`, valid for `ttl` vehicle
+    // seconds from now, into a signed
     // RoutableMessage. Returns the ByteArray to send, or null if no session.
-    function buildCommand(domain, plaintext) {
+    function buildCommand(domain, plaintext, ttl) {
         if (!hasSession(domain)) {
             return null;
         }
         var sess = mSessions[domain];
         sess[:counter] = sess[:counter] + 1;
         var counter = sess[:counter];
-        var expiresAt = vehicleClockNow(sess) + COMMAND_TTL;
+        var expiresAt = vehicleClockNow(sess) + ttl;
 
         var uuid = Cryptography.randomBytes(16);
         sess[:challenge] = uuid;

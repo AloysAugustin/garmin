@@ -11,8 +11,7 @@ using Toybox.Lang;
 //
 // Connect IQ processes one GATT operation at a time, so writes are queued and
 // sent one chunk at a time, each after the previous write completes. Incoming
-// notifications are reassembled using the 2-byte big-endian length prefix that
-// frames every protocol message.
+// chunks are reassembled by TeslaFramer.
 class TeslaBleManager extends Ble.BleDelegate {
 
     // Tesla vehicle GATT identifiers (from the protocol spec).
@@ -24,13 +23,6 @@ class TeslaBleManager extends Ble.BleDelegate {
     // length prefix, so smaller chunks are always safe.
     const CHUNK_SIZE = 20;
     const SCAN_TIMEOUT_MS = 20000;
-    // Same framing guards as the reference client: no message is larger than
-    // this, and a partial message older than RX_TIMEOUT_MS is discarded so a
-    // lost chunk cannot desynchronize the length-prefix framing.
-    const MAX_MESSAGE_SIZE = 1024;
-    // The reference client uses 1 s, but Garmin watches can deliver the 20-byte
-    // chunks of a reply about 1 s apart.
-    const RX_TIMEOUT_MS = 3000;
     // After the first Tesla beacon, listen this long for stronger ones.
     const GATHER_MS = 1500;
     const MAX_CARS = 4;
@@ -61,13 +53,14 @@ class TeslaBleManager extends Ble.BleDelegate {
     hidden var mRxChunks;          // chunks received since connect()
     hidden var mScanPending;       // connect() waits for the profile registration
     hidden var mRegisterTimer;     // gives up waiting for it, see onRegisterWait
-    hidden var mMsgStartMs;        // when the first chunk of the buffered message came
-    hidden var mLastMsgStartMs;    // same, for the message last handed to the listener
+    hidden var mLastMsgStartMs;    // when the first chunk of the message last
+                                   // handed to the listener came
 
     hidden var mWriteQueue;        // array of ByteArray chunks pending write
     hidden var mWriting;
-    hidden var mInputBuffer;       // ByteArray accumulating notification data
-    hidden var mLastRxMs;          // System.getTimer() of the last notification
+    hidden var mWriteStartMs;      // when the chunk being written was handed over
+    hidden var mWriteSize;         // its size
+    hidden var mFramer;            // reassembles incoming chunks
     hidden var mScanning;
     hidden var mRegistered;
 
@@ -76,7 +69,7 @@ class TeslaBleManager extends Ble.BleDelegate {
         mListener = listener;
         mWriteQueue = [];
         mWriting = false;
-        mInputBuffer = []b;
+        mFramer = new TeslaFramer();
         mScanning = false;
         mRegistered = false;
         mScanPending = false;
@@ -127,8 +120,7 @@ class TeslaBleManager extends Ble.BleDelegate {
         mHeard = 0;
         dropDevice();
         dropLeftovers();
-        mInputBuffer = []b;
-        mLastRxMs = null;
+        mFramer.reset("new attempt");
         mWriteQueue = [];
         mWriting = false;
         mRxChunks = 0;
@@ -247,7 +239,9 @@ class TeslaBleManager extends Ble.BleDelegate {
             return;
         }
         mWriting = true;
+        mWriteStartMs = System.getTimer();
         var chunk = mWriteQueue[0];
+        mWriteSize = chunk.size();
         mWriteQueue = mWriteQueue.slice(1, mWriteQueue.size());
         try {
             mWriteChar.requestWrite(chunk, { :writeType => Ble.WRITE_TYPE_WITH_RESPONSE });
@@ -372,8 +366,6 @@ class TeslaBleManager extends Ble.BleDelegate {
         mTried++;
         TeslaLog.add("not our car, trying beacon " + (mTried + 1));
         dropDevice();
-        mInputBuffer = []b;
-        mLastRxMs = null;
         mWriteQueue = [];
         mWriting = false;
         pairWith(mCars[mTried][0]);
@@ -410,6 +402,7 @@ class TeslaBleManager extends Ble.BleDelegate {
             stopScanTimer();
             mDevice = device;
             mConnected = true;
+            mFramer.reset("new connection");
             enableNotifications();
         } else if (state == CONNECTION_REJECTED) {
             mListener.onBleError("Not allowed. Choose Continue when the watch asks.");
@@ -453,6 +446,9 @@ class TeslaBleManager extends Ble.BleDelegate {
     }
 
     function onDescriptorWrite(descriptor, status) {
+        if (mDevice == null) {
+            return; // cancelled meanwhile (subscribing can take 6 s)
+        }
         TeslaLog.add("subscribe status " + status);
         if (status == Ble.STATUS_SUCCESS) {
             mListener.onBleReady();
@@ -462,6 +458,11 @@ class TeslaBleManager extends Ble.BleDelegate {
     }
 
     function onCharacteristicWrite(characteristic, status) {
+        if (mDevice == null || !mWriting) {
+            return; // late, from an attempt that is over
+        }
+        TeslaLog.chunk("w " + mWriteSize + "B " + (System.getTimer() - mWriteStartMs) + "ms, "
+            + mWriteQueue.size() + " left");
         if (status != Ble.STATUS_SUCCESS) {
             mWriting = false;
             TeslaLog.add("write status " + status);
@@ -474,43 +475,25 @@ class TeslaBleManager extends Ble.BleDelegate {
             mListener.onBleSent();
             return;
         }
+        mListener.onBleChunkSent();
         writeNext();
     }
 
     function onCharacteristicChanged(characteristic, value) {
-        var now = System.getTimer();
+        if (mDevice == null) {
+            return; // late, from an attempt that is over
+        }
         mRxChunks++;
-        if (mRxChunks == 1) {
-            TeslaLog.add("rx first chunk " + value.size() + "B");
+        TeslaLog.chunk("rx " + value.size() + "B " + TeslaCrypto.toHex(
+            value.slice(0, value.size() < 3 ? value.size() : 3)));
+        var messages = mFramer.push(value, System.getTimer());
+        if (mFramer.replyInProgress()) {
+            mListener.onBleReplyChunk();
         }
-        if (mLastRxMs != null && now - mLastRxMs > RX_TIMEOUT_MS && mInputBuffer.size() > 0) {
-            TeslaLog.add("rx dropped partial " + mInputBuffer.size() + "B");
-            mInputBuffer = []b;
-        }
-        mLastRxMs = now;
-        if (mInputBuffer.size() == 0) {
-            mMsgStartMs = now;
-        }
-        mInputBuffer.addAll(value);
-        drainInput();
-    }
-
-    // Extract any complete length-prefixed messages from the input buffer.
-    hidden function drainInput() {
-        while (mInputBuffer.size() >= 2) {
-            var len = ((mInputBuffer[0] & 0xff) << 8) | (mInputBuffer[1] & 0xff);
-            if (len > MAX_MESSAGE_SIZE) {
-                mInputBuffer = []b; // garbage; resync on the next message
-                break;
-            }
-            if (mInputBuffer.size() < 2 + len) {
-                break; // wait for more chunks
-            }
-            var message = mInputBuffer.slice(2, 2 + len);
-            mInputBuffer = mInputBuffer.slice(2 + len, mInputBuffer.size());
-            mLastMsgStartMs = mMsgStartMs;
-            mMsgStartMs = System.getTimer(); // a following message starts now
-            TeslaLog.add("rx " + len + "B " + TeslaLog.fields(message));
+        for (var i = 0; i < messages.size() && mDevice != null; i++) {
+            var message = messages[i][0];
+            mLastMsgStartMs = messages[i][1];
+            TeslaLog.add("msg " + message.size() + "B " + TeslaLog.fields(message));
             mListener.onBleMessage(message);
         }
     }

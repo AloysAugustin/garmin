@@ -74,6 +74,10 @@ class LogView extends WatchUi.View {
     hidden function wrapped(dc, lines, font, width) {
         var rows = [];
         for (var i = 0; i < lines.size(); i++) {
+            if (dc.getTextWidthInPixels(lines[i], font) <= width) {
+                rows.add(lines[i]); // most lines; splitting words is slow
+                continue;
+            }
             var parts = Layout.wrap(dc, lines[i], font, width);
             for (var j = 0; j < parts.size(); j++) {
                 rows.add(j == 0 ? parts[j] : "  " + parts[j]);

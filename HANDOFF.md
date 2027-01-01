@@ -36,8 +36,15 @@ fenix7, venu3):
   written. Lock then ended with "No response from vehicle" after
   "Authenticating...": no handshake reply was accepted. Unknown yet whether
   nothing arrived or replies were dropped; errors while handling a reply were
-  swallowed silently and are now logged, with chunk counts. Next: read the
-  Debug log after a Lock.
+  swallowed silently and are now logged, with chunk counts.
+- **Cause found in the next log (2027-01-01): the link is very slow** (see
+  AGENTS.md). The reply was being cut up by the 3 s gap rule and the 40 s
+  timer started before the write. Fixed; a Lock should now take about 1.5-2
+  minutes. **Next: retry Lock on the car** and read
+  `GARMIN/APPS/LOGS/TeslaKey-instinct2.TXT`.
+- Speed-ups to try once Lock works: cache the session between uses
+  (protocol.md "Caching session state": skips the handshake, about half the
+  time), and writing without response (unknown whether the car accepts it).
 - New **Debug log** menu item: last ~80 steps (scan, rssi, connection state,
   tx/rx sizes and protobuf fields, faults, result), kept across restarts.
   No keys or VIN. Ask the owner for a photo of it after a failed try.

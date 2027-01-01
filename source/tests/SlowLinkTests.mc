@@ -1,0 +1,279 @@
+using Toybox.Test;
+using Toybox.System;
+using Toybox.Lang;
+
+// Stands in for TeslaBleManager, which needs a radio: records what is sent.
+(:test)
+class FakeBle {
+    var sent = [];
+    var startedAt = null;
+    var disconnected = false;
+
+    function initialize() {
+    }
+    function setup() {
+    }
+    function connect(name) {
+    }
+    function send(message) {
+        sent.add(message);
+    }
+    function disconnect() {
+        disconnected = true;
+    }
+    function tryAnother() {
+        return false;
+    }
+    function rxChunks() {
+        return 0;
+    }
+    function lastMessageStartedAt() {
+        return startedAt;
+    }
+}
+
+(:test)
+class FakeSink {
+    var ok = null;
+    var msg = null;
+
+    function initialize() {
+    }
+    function onStatus(text) {
+    }
+    function onResult(success, text) {
+        ok = success;
+        msg = text;
+    }
+}
+
+// A very slow link, with the timings seen on a real Instinct 2: ~2.3 s to
+// write a 20-byte chunk, 3.5-5 s between received ones.
+(:test)
+module SlowLinkTests {
+
+    const CLOCK = 1000; // the fake car's clock when it answers the handshake
+
+    function hex(s) {
+        return TeslaCrypto.fromHex(s);
+    }
+
+    // Length-prefixed 20-byte chunks, as the car sends them.
+    function chunks(message) {
+        var framed = []b;
+        framed.add(message.size() >> 8);
+        framed.add(message.size() & 0xff);
+        framed.addAll(message);
+        var out = [];
+        for (var i = 0; i < framed.size(); i += 20) {
+            out.add(framed.slice(i, i + 20 < framed.size() ? i + 20 : framed.size()));
+        }
+        return out;
+    }
+
+    function reply(rest) {
+        var msg = []b;
+        msg.addAll(Pb.fieldBytes(6, Pb.fieldBytes(2, hex(CryptoTests.ROUTING_ADDR))));
+        msg.addAll(Pb.fieldBytes(7, Pb.fieldVarint(1, TeslaProto.DOMAIN_VEHICLE_SECURITY)));
+        msg.addAll(rest);
+        return msg;
+    }
+
+    // The car's answer to a handshake: session info signed for its uuid.
+    function sessionReply(handshake) {
+        var info = []b;
+        info.addAll(Pb.fieldVarint(1, 7));
+        info.addAll(Pb.fieldBytes(2, hex(CryptoTests.VEHICLE_PUB)));
+        info.addAll(Pb.fieldBytes(3, hex(CryptoTests.EPOCH)));
+        info.addAll(Pb.fieldFixed32(4, CLOCK));
+        var signed = TeslaCrypto.sessionInfoMetadata(TeslaCrypto.strBytes(CryptoTests.VIN),
+            Pb.firstBytes(Pb.decode(handshake), 51));
+        signed.addAll(info);
+        var tag = TeslaCrypto.hmacSha256(
+            TeslaCrypto.sessionInfoKey(hex(CryptoTests.SHARED_K)), signed);
+        var rest = []b;
+        rest.addAll(Pb.fieldBytes(13, Pb.fieldBytes(6, Pb.fieldBytes(1, tag))));
+        rest.addAll(Pb.fieldBytes(15, info));
+        return reply(rest);
+    }
+
+    function faultReply(fault) {
+        var status = Pb.fieldVarint(1, TeslaProto.OPSTATUS_ERROR);
+        status.addAll(Pb.fieldVarint(2, fault));
+        return reply(Pb.fieldBytes(12, status));
+    }
+
+    // expires_at of an HMAC-signed command.
+    function expiresAt(command) {
+        var sig = Pb.decode(Pb.firstBytes(Pb.decode(command), 13));
+        return Pb.firstInt(Pb.decode(Pb.firstBytes(sig, 8)), 3).toNumber();
+    }
+
+    // Push `all` through the framer, `gapMs` apart.
+    function pushAll(framer, all, startMs, gapMs) {
+        var got = [];
+        for (var i = 0; i < all.size(); i++) {
+            got.addAll(framer.push(all[i], startMs + i * gapMs));
+        }
+        return got;
+    }
+
+    (:test)
+    function testSlowChunksReassemble(logger) {
+        var message = sessionReply(TeslaProto.handshakeRequest(2, hex(CryptoTests.CLIENT_PUB),
+            hex(CryptoTests.ROUTING_ADDR), hex(CryptoTests.REQUEST_UUID)));
+        var all = chunks(message);
+        logger.debug("handshake reply: " + message.size() + "B, " + all.size() + " chunks");
+        var gaps = [3500, 5000, 29000];
+        for (var g = 0; g < gaps.size(); g++) {
+            var got = pushAll(new TeslaFramer(), all, 1000, gaps[g]);
+            Test.assertEqualMessage(got.size(), 1, "lost at a gap of " + gaps[g]);
+            Test.assertEqual(TeslaCrypto.toHex(got[0][0]), TeslaCrypto.toHex(message));
+            Test.assertEqualMessage(got[0][1], 1000, "not dated from the first chunk");
+        }
+        return true;
+    }
+
+    (:test)
+    function testFramerResets(logger) {
+        var message = reply([0x52, 0x02, 0x10, 0x01]b);
+        var all = chunks(message);
+
+        // More than 30 s of silence: the partial message is dropped.
+        var f = new TeslaFramer();
+        f.push(all[0], 0);
+        var got = pushAll(f, all, 30001, 100);
+        Test.assertEqual(got.size(), 1);
+        Test.assertEqual(got[0][1], 30001);
+
+        // A new connection drops it too.
+        f = new TeslaFramer();
+        f.push(all[0], 0);
+        f.reset("new connection");
+        Test.assert(!f.replyInProgress());
+        Test.assertEqual(pushAll(f, all, 100, 100).size(), 1);
+
+        // An impossible length is dropped, and the next message still works.
+        f = new TeslaFramer();
+        Test.assertEqual(f.push([0x04, 0x01, 0x32, 0x00]b, 0).size(), 0);
+        Test.assertEqual(pushAll(f, all, 100, 100).size(), 1);
+        return true;
+    }
+
+    // Only a reply to us counts as progress, not the car's own messages.
+    (:test)
+    function testReplyInProgress(logger) {
+        var message = reply([0x52, 0x02, 0x10, 0x01]b);
+        var all = chunks(message);
+        var chatter = new [31]b;
+        chatter[0] = 0x1a;
+        var own = chunks(chatter);
+
+        var f = new TeslaFramer();
+        f.push(own[0], 0);
+        Test.assertMessage(!f.replyInProgress(), "car's own message counted");
+        Test.assertEqual(f.push(own[1], 4000).size(), 1);
+        f.push(all[0], 8000);
+        Test.assertMessage(f.replyInProgress(), "reply not recognised");
+        Test.assertEqual(f.push(all[1], 12000).size(), 1);
+        Test.assertMessage(!f.replyInProgress(), "finished reply still counted");
+
+        // Two messages sharing a chunk.
+        var joined = own[1].slice(0, null);
+        joined.addAll(all[0].slice(0, 7));
+        f.push(own[0], 16000);
+        Test.assertEqual(f.push(joined, 20000).size(), 1);
+        Test.assert(f.replyInProgress());
+        var rest = all[0].slice(7, null);
+        rest.addAll(all[1]);
+        var got = f.push(rest, 24000);
+        Test.assertEqual(got.size(), 1);
+        Test.assertEqual(got[0][1], 20000);
+        return true;
+    }
+
+    (:test)
+    function testReplyWait(logger) {
+        var c = new TeslaController(new TeslaKey());
+        Test.assertEqual(c.replyWaitMs(0), 40000);
+        Test.assertEqual(c.replyWaitMs(45000), 40000);
+        Test.assertEqual(c.replyWaitMs(100000), 20000);
+        Test.assertEqual(c.replyWaitMs(120000), 0);
+        Test.assertEqual(c.replyWaitMs(150000), 0);
+        return true;
+    }
+
+    // A controller that has sent Lock to the fake car, whose handshake reply
+    // took `slowMs` to arrive. Returns [controller, ble, sink].
+    function lockSent(slowMs) {
+        var key = new TeslaKey();
+        key.setTestIdentity(TeslaCrypto.reverseBytes(hex(CryptoTests.CLIENT_PRIV)),
+            CryptoTests.VIN, null);
+        var c = new TeslaController(key);
+        var ble = new FakeBle();
+        var sink = new FakeSink();
+        c.setTestBle(ble);
+        c.setSink(sink);
+        c.start(TeslaController.INTENT_LOCK);
+        key.setTestIdentity(TeslaCrypto.reverseBytes(hex(CryptoTests.CLIENT_PRIV)),
+            CryptoTests.VIN, hex(CryptoTests.ROUTING_ADDR));
+        c.onBleReady();
+        c.onBleChunkSent();
+        c.onBleSent();
+        c.onBleReplyChunk();
+        ble.startedAt = System.getTimer() - slowMs;
+        c.onBleMessage(sessionReply(ble.sent[0]));
+        Test.assertEqualMessage(ble.sent.size(), 2, "no command after the handshake");
+        return [c, ble, sink];
+    }
+
+    function assertNear(got, want, what) {
+        Test.assertMessage(got >= want && got <= want + 1, what + ": " + got + ", want " + want);
+    }
+
+    // The command must still be valid when its last chunk reaches the car.
+    (:test)
+    function testSlowLock(logger) {
+        var s = lockSent(40000);
+        var command = s[1].sent[1];
+        logger.debug("command: " + command.size() + "B, " + chunks(command).size() + " chunks");
+        // The car's clock has moved on 40 s while its answer trickled in.
+        assertNear(expiresAt(command), CLOCK + 40 + TeslaKey.COMMAND_TTL, "expiry");
+        s[0].onBleSent();
+        s[0].onBleMessage(reply(Pb.fieldBytes(10, []b)));
+        Test.assertEqual(s[2].ok, true);
+        Test.assertEqual(s[2].msg, "Lock OK");
+        Test.assert(s[1].disconnected);
+        return true;
+    }
+
+    // TIME_TO_LIVE_TOO_LONG: retried once with a shorter validity, then given up.
+    (:test)
+    function testTtlTooLong(logger) {
+        var s = lockSent(0);
+        assertNear(expiresAt(s[1].sent[1]), CLOCK + TeslaKey.COMMAND_TTL, "first expiry");
+        s[0].onBleSent();
+        s[0].onBleMessage(faultReply(TeslaController.FAULT_TIME_TO_LIVE_TOO_LONG));
+        Test.assertEqualMessage(s[1].sent.size(), 3, "not retried");
+        assertNear(expiresAt(s[1].sent[2]), CLOCK + TeslaKey.COMMAND_TTL_SHORT, "second expiry");
+        s[0].onBleSent();
+        s[0].onBleMessage(faultReply(TeslaController.FAULT_TIME_TO_LIVE_TOO_LONG));
+        Test.assertEqualMessage(s[1].sent.size(), 3, "retried again");
+        Test.assertEqual(s[2].ok, false);
+        return true;
+    }
+
+    // A stalled write is reported as not sent; a missing reply is not.
+    (:test)
+    function testTimeoutTexts(logger) {
+        var s = lockSent(0);
+        s[0].onReplyTimeout();
+        Test.assertEqual(s[2].ok, false);
+        Test.assertMessage(s[2].msg.find("while sending") != null, s[2].msg);
+        s = lockSent(0);
+        s[0].onBleSent();
+        s[0].onReplyTimeout();
+        Test.assertMessage(s[2].msg.find("may have worked") != null, s[2].msg);
+        return true;
+    }
+}
