@@ -4,8 +4,8 @@ using Toybox.Lang;
 // 2-byte big-endian length followed by that many bytes. Takes the time as an
 // argument so that slow links can be tested.
 //
-// Chunks get lost: on an Instinct 2 only the first 3-6 of a 9-chunk reply
-// arrive, then the car's next message starts. So a chunk that looks like the
+// Chunks get lost: on an Instinct 2 often only the first 3-6 of a 9-chunk
+// reply arrive, then the car's next message starts. So a chunk that looks like the
 // start of a message always starts one. If that (or a long silence) leaves a
 // reply to us unfinished, the part we have is handed over as truncated.
 class TeslaFramer {

@@ -91,6 +91,10 @@ class TeslaController {
     hidden var mTtl;        // validity of the commands we sign, in seconds
     hidden var mSentMs;     // when our last message was fully written, or null
     hidden var mHandshakes; // repeats of the handshake on this connection
+    hidden var mCached;     // using a stored session, no handshake needed so far
+    hidden var mRefused;    // the car refused the stored session: one resend only
+    hidden var mAnswered;   // the car verified the command, but declined it
+    hidden var mStartMs;
     hidden var mIncomplete; // a reply to our last request was cut off
     hidden var mPairWaiting;
     hidden var mRejectedReply; // an encrypted reply failed verification
@@ -109,6 +113,10 @@ class TeslaController {
         mAttempts = 0;
         mPairWaiting = false;
         mRejectedReply = false;
+        mCached = false;
+        mRefused = false;
+        mAnswered = false;
+        mStartMs = System.getTimer();
     }
 
     function setup() {
@@ -141,6 +149,10 @@ class TeslaController {
         }
         mIntent = intent;
         flushLog();
+        mStartMs = System.getTimer();
+        mCached = false;
+        mRefused = false;
+        mAnswered = false;
         TeslaLog.begin(intentName() + (mKey.encrypts() ? " (GCM)" : ""));
         mDomain = TeslaProto.DOMAIN_VEHICLE_SECURITY;
         mTtl = TeslaKey.COMMAND_TTL;
@@ -164,6 +176,9 @@ class TeslaController {
     function cancel() {
         clearReplyTimer();
         clearRetryTimer();
+        if (mState == STATE_WAIT_RESULT && mSentMs != null) {
+            mKey.dropSession(); // no answer so far: see result()
+        }
         mBle.disconnect();
         mState = STATE_IDLE;
         flushLog();
@@ -235,6 +250,11 @@ class TeslaController {
             var role = (mIntent == INTENT_PAIR_OWNER)
                 ? TeslaProto.ROLE_OWNER : TeslaProto.ROLE_DRIVER;
             transmit(mKey.buildAddKey(role), STATE_WAIT_PAIR);
+        } else if (!mRefused && mKey.restoreSession()) {
+            mCached = true;
+            TeslaLog.add("cached session, counter " + mKey.lastCounter(mDomain));
+            report(intentName() + "...");
+            sendCommand();
         } else {
             report("Authenticating...");
             sendHandshake();
@@ -293,7 +313,8 @@ class TeslaController {
 
     // The start of a reply to us whose end was lost. It can open a session (if
     // enough of its tag arrived, see TeslaKey.verifyInfo) or tell us that the
-    // car refused, but never that a command worked.
+    // car refused, but never that a command worked, and it never makes us send
+    // a command again.
     function onBleTruncated(message) {
         if (!isWaiting()) {
             return;
@@ -307,11 +328,20 @@ class TeslaController {
             }
             if (mState == STATE_WAIT_SESSION) {
                 handleSessionResponse(routable);
-            } else if (routable.hasKey(:fault) && routable[:fault] != 0
-                    && !routable.hasKey(:gcmResponse)) {
+                return;
+            }
+            var fault = routable.hasKey(:fault) ? routable[:fault] : 0;
+            TeslaLog.add("answer cut off, fault " + fault);
+            if (fault != 0 && !routable.hasKey(:gcmResponse) && !isRetryable(fault)
+                    && !needsNewSession(fault)) {
                 handleCommandResponse(routable);
-            } else if (!routable.hasKey(:sessionInfo)) {
+            } else if (mCached || fault != 0 || !routable.hasKey(:sessionInfo)) {
+                // (Else it is a late answer to a handshake.)
                 mIncomplete = true;
+                if (mCached && mSentMs != null) {
+                    // Surely the answer to our command: don't wait long for more.
+                    armReplyTimerFor(HANDSHAKE_SILENCE_MS);
+                }
             }
         } catch (e) {
             TeslaLog.add("error in reply: " + e.getErrorMessage());
@@ -468,6 +498,18 @@ class TeslaController {
     // nominalError means the car refused. OPERATIONSTATUS_WAIT means busy.
     hidden function handleCommandResponse(routable) {
         var hasInfo = routable.hasKey(:sessionInfo);
+        var fault = routable.hasKey(:fault) ? routable[:fault] : 0;
+        if (needsNewSession(fault)) {
+            if (mCached) {
+                replaceSession(fault);
+                return;
+            }
+            if (mRefused) {
+                TeslaLog.add("command fault " + fault + " again");
+                result(false, faultMessage(fault));
+                return;
+            }
+        }
         if (hasInfo) {
             // The car attaches fresh session info when it suspects a desync.
             if (mKey.refreshFromResponse(mDomain, routable)) {
@@ -476,7 +518,6 @@ class TeslaController {
             }
         }
 
-        var fault = routable.hasKey(:fault) ? routable[:fault] : 0;
         if (fault != 0) {
             TeslaLog.add("command fault " + fault);
             if (fault == FAULT_RESPONSE_MTU_EXCEEDED) {
@@ -524,6 +565,7 @@ class TeslaController {
             + (vc.hasKey(:opStatus) ? " status " + vc[:opStatus] : "")
             + (vc.hasKey(:nominalError) ? " error " + vc[:nominalError] : ""));
         if (vc.hasKey(:nominalError)) {
+            mAnswered = true;
             result(false, nominalMessage(vc[:nominalError]));
             return;
         }
@@ -552,6 +594,35 @@ class TeslaController {
         } else {
             result(false, "Vehicle busy. Try again.");
         }
+    }
+
+    // The car refused a command made with the stored session, e.g. because it
+    // restarted since: get a new session and send the command once more.
+    hidden function replaceSession(fault) {
+        TeslaLog.add("cached session refused, fault " + fault);
+        mKey.dropSession();
+        mCached = false;
+        mRefused = true;
+        if (fault == FAULT_TIME_TO_LIVE_TOO_LONG) {
+            mTtl = TeslaKey.COMMAND_TTL_SHORT; // in case it was not the clock
+        }
+        mHandshakes = 0;
+        mIncomplete = false;
+        report("Authenticating...");
+        sendHandshake();
+    }
+
+    // Faults that a new handshake can fix when the session came from storage.
+    // The last two also come from another Tesla nearby; the handshake finds
+    // out (see handleSessionResponse).
+    hidden function needsNewSession(fault) {
+        return fault == FAULT_INVALID_SIGNATURE
+            || fault == FAULT_INVALID_TOKEN_OR_COUNTER
+            || fault == FAULT_INCORRECT_EPOCH
+            || fault == FAULT_TIME_EXPIRED
+            || fault == FAULT_TIME_TO_LIVE_TOO_LONG
+            || fault == FAULT_UNKNOWN_KEY
+            || fault == FAULT_WRONG_PERSONALIZATION;
     }
 
     // Faults the reference client retries (pkg/protocol/error.go).
@@ -700,6 +771,8 @@ class TeslaController {
             if (mState == STATE_WAIT_PAIR) {
                 // onBleSent ends pairing, so the request was not fully written.
                 result(false, "Disconnected before the request was sent. Try again.");
+            } else if (mState == STATE_WAIT_RESULT && mSentMs != null) {
+                result(false, "Disconnected. " + intentName() + " may have worked.");
             } else {
                 result(false, "Disconnected");
             }
@@ -733,6 +806,9 @@ class TeslaController {
 
     function onReplyTimeout() {
         clearReplyTimer();
+        if (mState == STATE_IDLE) {
+            return; // the attempt is over, keep its result
+        }
         if (isWaiting() && mSentMs != null) {
             mBle.handOverPartialReply();
             if (!isWaiting() || mReplyTimer != null || mRetryTimer != null) {
@@ -786,6 +862,13 @@ class TeslaController {
     hidden function result(ok, msg) {
         TeslaLog.add("rx chunks " + mBle.rxChunks());
         TeslaLog.add((ok ? "done: " : "failed: ") + msg);
+        TeslaLog.add("total " + ((System.getTimer() - mStartMs) / 1000.0).format("%.1f") + "s, "
+            + (mCached ? "cached session" : (mRefused ? "cached session refused" : "no cached session")));
+        if (!ok && mState == STATE_WAIT_RESULT && mSentMs != null && !mAnswered) {
+            // Sent, but refused or not clearly answered: maybe the session is
+            // stale, so start the next command with a handshake.
+            mKey.dropSession();
+        }
         clearReplyTimer();
         clearRetryTimer();
         mBle.disconnect();

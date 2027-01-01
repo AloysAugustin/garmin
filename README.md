@@ -225,7 +225,8 @@ The app implements the client side of Tesla's protocol on top of Connect IQ's
 1. **Identity.** On first launch the app generates a NIST P-256 (secp256r1) key
    pair and stores it in the app's persistent storage. The **public key** is the
    identity the car whitelists.
-2. **Handshake.** For each connection the app sends a `SessionInfoRequest` to the
+2. **Handshake.** If it has no session stored from an earlier command, or the
+   car refuses that one, the app sends a `SessionInfoRequest` to the
    VCSEC domain. The car replies with its ephemeral public key, an anti-replay
    counter, its epoch and clock. The reply's integrity tag is bound to the
    request's random `uuid`, so a replayed or forged reply is rejected.
@@ -400,6 +401,9 @@ sideload it from the Connect IQ simulator / VS Code extension.
   storage; it is never transmitted.
 - Commands are bound to the VIN, epoch, counter and an expiry time, preventing
   replay and relay beyond a short window.
+- The session from the last handshake (shared key, counter, clock) is kept in
+  the app's storage for the next command. A new counter is saved before each
+  command is sent, so none is used twice.
 - Session-info responses from the car are integrity-checked before use. If
   Bluetooth loses the end of one, it is accepted only when all the session
   info and at least 8 bytes of its 32-byte tag arrived and match.

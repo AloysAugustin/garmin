@@ -240,6 +240,7 @@ module SlowLinkTests {
         var key = new TeslaKey();
         key.setTestIdentity(TeslaCrypto.reverseBytes(hex(CryptoTests.CLIENT_PRIV)),
             CryptoTests.VIN, null);
+        key.dropSession();
         var c = new TeslaController(key);
         var ble = new FakeBle();
         var sink = new FakeSink();

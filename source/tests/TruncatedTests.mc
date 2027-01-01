@@ -3,8 +3,8 @@ using Toybox.Application;
 using Toybox.System;
 using Toybox.Lang;
 
-// Replies whose end never arrives: on a real Instinct 2 at most 6 of the 9
-// chunks (120 bytes) of the session info reply do.
+// Replies whose end never arrives: on a real Instinct 2 often only 3-6 of the
+// 9 chunks of the session info reply do.
 (:test)
 module TruncatedTests {
 
@@ -40,7 +40,7 @@ module TruncatedTests {
     }
 
     // The layout measured at the car: where the tag starts in the framed
-    // message, and how much of it is in the first 120 bytes.
+    // message, and how much of it is in the first 6 chunks.
     (:test)
     function testReplyLayout(logger) {
         var want = [[16, 175, 0], [2, 161, 8], [1, 160, 9], [0, 155, 14]];
@@ -188,6 +188,7 @@ module TruncatedTests {
         Application.Storage.deleteValue("addrLen");
         var key = new TeslaKey();
         key.setTestIdentity(TeslaCrypto.reverseBytes(hex(CryptoTests.CLIENT_PRIV)), CryptoTests.VIN, null);
+        key.dropSession();
         var c = new TeslaController(key);
         var ble = new WiredBle(c);
         var sink = new FakeSink();

@@ -1,6 +1,7 @@
 using Toybox.Application;
 using Toybox.Cryptography;
 using Toybox.System;
+using Toybox.Time;
 using Toybox.Lang;
 
 // TeslaKey holds all persistent key material and per-domain session state, and
@@ -15,12 +16,13 @@ class TeslaKey {
     const STORE_PUB = "clientPub";
     const STORE_VIN = "vin";
     const STORE_ADDRESS_LENGTH = "addrLen";
+    const STORE_SESSION = "session";
 
     // Length of the routing address we ask the car to reply to. Tesla's client
     // uses 16 bytes, but the car repeats it in its reply, and an Instinct 2
-    // receives only the first 120 bytes of that: with 16 the integrity tag is
-    // lost, with 1 there are 8-9 bytes of it. The BLE test stores the length
-    // that worked.
+    // often loses the end of that: the shorter the address, the sooner enough
+    // of the integrity tag has arrived. 1 byte works on a real car. The BLE
+    // test stores the length that worked.
     const DEFAULT_ADDRESS_LENGTH = 1;
 
     // How far in the future (vehicle seconds) a command is valid.
@@ -48,6 +50,7 @@ class TeslaKey {
     //   { :key, :vehiclePub, :epoch, :counter, :clockTime, :timerMs, :verified,
     //     :challenges (uuids of the last requests, newest last, one of which a
     //     session info reply must be signed for),
+    //     :offset (car clock minus Time.now(), set when first stored),
     //     :requestHash (binds encrypted replies to the last command),
     //     :replyCounters (counters of replies accepted for that command) }
     hidden var mSessions;
@@ -76,6 +79,7 @@ class TeslaKey {
         if (mPriv == null) {
             mPriv = TeslaCrypto.generatePrivateKey();
             Application.Storage.setValue(STORE_PRIV, mPriv);
+            dropSession();
         }
         mPub = TeslaCrypto.publicKeyFromPrivate(mPriv);
         Application.Storage.deleteValue(STORE_PUB);
@@ -113,7 +117,11 @@ class TeslaKey {
 
     // Called when the user edits app settings in Garmin Connect.
     function reloadSettings() {
+        var before = mVin;
         loadVin();
+        if (before == null || !before.equals(mVin)) {
+            dropSession();
+        }
         loadEncrypt();
     }
 
@@ -135,6 +143,7 @@ class TeslaKey {
 
     function setVin(vin) {
         mVin = vin.toUpper();
+        dropSession();
         Application.Storage.setValue(STORE_VIN, mVin);
     }
 
@@ -187,7 +196,7 @@ class TeslaKey {
         return mAddressLength;
     }
 
-    // Drop all session state (e.g. on disconnect).
+    // Drop all session state (e.g. on disconnect). The stored session stays.
     function resetSessions() {
         mSessions = {};
     }
@@ -262,6 +271,7 @@ class TeslaKey {
             shift = MAX_BACKDATE_MS;
         }
         sess[:timerMs] = sess[:timerMs] - shift;
+        sess[:offset] = null;
         return shift;
     }
 
@@ -400,7 +410,104 @@ class TeslaKey {
         }
         sess[:clockTime] = info[:clockTime];
         sess[:timerMs] = System.getTimer();
+        sess[:offset] = null;
         return true;
+    }
+
+    // --- Stored session -----------------------------------------------------
+    //
+    // The verified VCSEC session is kept between uses, so that a command needs
+    // no handshake (protocol.md "Caching session state"). One ByteArray:
+    //   version (1) | binding (8) | K (16) | car public key (65) | epoch (16)
+    //   | counter (4) | car clock minus Time.now() in seconds (4)
+    // The binding is a hash of the VIN and our public key: a session made for
+    // another car or key is never used. K is as secret as our private key,
+    // which is stored the same way: never log it.
+
+    const SESSION_VERSION = 1;
+    const SESSION_SIZE = 114;
+
+    // Forget the session, here and in storage.
+    function dropSession() {
+        mSessions = {};
+        Application.Storage.deleteValue(STORE_SESSION);
+    }
+
+    // Use the stored session. Returns false if there is none for this car.
+    function restoreSession() {
+        var b = Application.Storage.getValue(STORE_SESSION);
+        if (b == null) {
+            return false;
+        }
+        if (!(b instanceof Lang.ByteArray) || b.size() != SESSION_SIZE || b[0] != SESSION_VERSION
+                || !TeslaCrypto.constantTimeEquals(b.slice(1, 9), sessionBinding())) {
+            dropSession();
+            return false;
+        }
+        var offset = getInt32(b, 110);
+        mSessions[TeslaProto.DOMAIN_VEHICLE_SECURITY] = {
+            :key => b.slice(9, 25),
+            :vehiclePub => b.slice(25, 90),
+            :epoch => b.slice(90, 106),
+            :counter => getInt32(b, 106),
+            :clockTime => Time.now().value() + offset,
+            :timerMs => System.getTimer(),
+            :offset => offset,
+            :verified => true,
+            :challenges => []
+        };
+        return true;
+    }
+
+    // Called with the counter of a command before it is sent, so that no
+    // counter is ever used twice, whatever happens next.
+    hidden function storeSession(domain, sess) {
+        if (domain != TeslaProto.DOMAIN_VEHICLE_SECURITY || sess[:vehiclePub] == null
+                || sess[:epoch].size() != 16) {
+            return;
+        }
+        if (sess[:offset] == null) {
+            // Only once per handshake: each conversion rounds to a second, and
+            // doing it for every command would add up.
+            sess[:offset] = vehicleClockNow(sess) - Time.now().value();
+        }
+        var b = []b;
+        b.add(SESSION_VERSION);
+        b.addAll(sessionBinding());
+        b.addAll(sess[:key]);
+        b.addAll(sess[:vehiclePub]);
+        b.addAll(sess[:epoch]);
+        addInt32(b, sess[:counter]);
+        addInt32(b, sess[:offset]);
+        try {
+            Application.Storage.setValue(STORE_SESSION, b);
+        } catch (e) {
+            // E.g. storage full. An old counter must not stay behind.
+            Application.Storage.deleteValue(STORE_SESSION);
+            TeslaLog.add("session not stored: " + e.getErrorMessage());
+        }
+    }
+
+    hidden function sessionBinding() {
+        var b = vinBytes();
+        b.addAll(mPub);
+        return TeslaCrypto.sha256(b).slice(0, 8);
+    }
+
+    hidden function addInt32(b, n) {
+        for (var shift = 24; shift >= 0; shift -= 8) {
+            b.add((n >> shift) & 0xff);
+        }
+    }
+
+    hidden function getInt32(b, at) {
+        return ((b[at] & 0xff) << 24) | ((b[at + 1] & 0xff) << 16)
+            | ((b[at + 2] & 0xff) << 8) | (b[at + 3] & 0xff);
+    }
+
+    // The counter of the last command, for the log.
+    function lastCounter(domain) {
+        return hasSession(domain) ? mSessions[domain][:counter] : 0;
     }
 
     // --- Command construction ----------------------------------------------
@@ -417,12 +524,14 @@ class TeslaKey {
     // Wrap a plaintext command payload P for `domain`, valid for `ttl` vehicle
     // seconds from now, into a signed
     // RoutableMessage. Returns the ByteArray to send, or null if no session.
+    // The session is stored with the new counter before this returns.
     function buildCommand(domain, plaintext, ttl) {
         if (!hasSession(domain)) {
             return null;
         }
         var sess = mSessions[domain];
         sess[:counter] = sess[:counter] + 1;
+        storeSession(domain, sess);
         var counter = sess[:counter];
         var expiresAt = vehicleClockNow(sess) + ttl;
 

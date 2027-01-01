@@ -256,7 +256,8 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in certs/developer_key.pem -out c
 - `minApiLevel` is **3.1.0** (was 3.3.0 for no recorded reason): that adds
   vívoactive 3 Music/LTE, FR 645 Music and D2 Air, whose last firmware is
   API 3.1–3.2 but has every API used. Tests pass on vívoactive 3 Music.
-- Unit tests: 63 (incl. `SlowLinkTests`, `TruncatedTests`, `BleTestTests`) pass on instinct2
+- Unit tests: 71 (incl. `SlowLinkTests`, `TruncatedTests`, `SessionCacheTests`,
+  `BleTestTests`) pass on instinct2
   (2027-01-01);
   34 on instinct2, fenix7 and venu3; 32 (incl. beacon `AdvTests`, SDK 9.3.1) pass on instinct2,
   fenix7 and venu3; 29 (incl. Drive) on instinct2, venu3 and vivoactive3m;
@@ -308,18 +309,22 @@ indications and write with response):
   chunks are too far apart: Tesla's client uses a 1 s limit. Not verified.)
 - **Except the add-key request**: CCCD 0x0002, write with response. Pairing
   worked that way, so it is left alone (`TeslaController.start`).
-- **The end of a long reply never arrives** (BLE test E/F/G, two runs). Of
-  the 175-byte session info reply (9 chunks) the first 3-6 chunks come, 6 at
-  best, then the car's next message starts. So at most 120 framed bytes.
+- **Works on the real car** (build 05775ba): BLE test H verified, then Unlock
+  OK in 26.5 s, with a handshake.
+- **The end of a long reply is often lost, but there is no fixed limit.** In
+  BLE test E/F/G only the first 3-6 of the 9 chunks of the session info reply
+  came, then the car's next message started. With build 05775ba the first
+  reply was cut after 5 chunks in both runs, and the second one, on the same
+  connection, was complete with the full 32-byte tag. So asking again is what
+  helps; why the first is cut is unknown.
   - Field order on the wire: to_destination (our address, 20 B for a 16-byte
     one), from_destination (4), session_info (94), signature_data with the tag
     (38), request_uuid (19). With a 16-byte address the tag is at framed bytes
-    126-158: none of it arrives.
-  - **So we use a short routing address** (`TeslaKey.DEFAULT_ADDRESS_LENGTH`,
-    1 byte): tag bytes in the first 120: 9 with 1 byte, 8 with 2, 14 with no
-    address; one less when the counter needs 2 varint bytes (128 and up), so
-    2 bytes then is too long. **Not verified yet that the car answers a short
-    or missing address**: Tesla's client always sends 16 bytes.
+    126-158.
+  - **We use a 1-byte routing address** (`TeslaKey.DEFAULT_ADDRESS_LENGTH`):
+    shorter replies, and a tag that comes sooner. The car answers it (Tesla's
+    client always sends 16 bytes). If 6 chunks arrive, they hold 9 tag bytes
+    (8 with a counter of 128 and up). 2 bytes or no address: not tried.
   - `TeslaFramer` starts a new message at every chunk that looks like one
     (`00 1f 1a`, `00 xx 32`, `00 xx 3a`) and hands over an unfinished reply as
     truncated. `TeslaProto.parseTruncated` keeps complete fields only, plus
@@ -332,7 +337,22 @@ indications and write with response):
     of ours or passes a tag check (`isForUs`, `isHandshakeReply`).
 - The car's own messages: 31 bytes starting `1a`, 41 bytes starting `32` (so
   `0x32` alone does not mean a reply; `isReplyStart` looks at the address).
-- Not seen yet: a verified session or a command with the new settings.
+- **Stored session** (`TeslaKey` "Stored session", Storage `session`): a command
+  first uses the session of the last one, without a handshake. Not tried on
+  the car yet.
+  - The counter is stored in `buildCommand`, before the command is sent.
+  - The car's clock is stored relative to `Time.now()` (`System.getTimer()`
+    resets), converted once per handshake: doing it per command adds up
+    rounding errors.
+  - Bound to a hash of the VIN and our public key; dropped when either changes.
+  - Refused with a session, counter or time fault (or unknown key / wrong VIN,
+    which another Tesla nearby would say): dropped, new handshake, **one**
+    resend.
+  - Silence, a cut-off or unverifiable answer, a lost connection or BACK while
+    waiting: dropped, never resent, "may have worked". A refusal carries
+    session info, so it is long and may well be cut off: then the user has to
+    repeat the command, which starts with a handshake.
+  - It holds the shared key: never log it.
 - `TeslaBleManager.setLink(cccd, withResponse, gapMs)` sets this per
   connection. Subscribing takes ~6 s; received chunks were up to 5 s apart
   with indications.
@@ -355,10 +375,10 @@ indications and write with response):
   bytes (control), stops at the first "SESSION VERIFIED" and stores that
   length (Storage `addrLen`), which the commands then use. It prints received
   chunks in full.
-- **Memory is tight on the Instinct 2** (~94 KB, ~70 used): the first version
+- **Memory is tight on the Instinct 2** (94 KB; a Lock uses up to 77): the first version
   of that full log crashed with "Out Of Memory", which unit tests don't show.
   Received chunks are held as packed ByteArrays; a full log (170 entries)
-  peaks at 85 KB. Re-check in the real app when holding more.
+  peaks at 87 KB. Re-check in the real app when holding more.
 - **At most 3 timers can run at once** on instinct2 (measured in the
   simulator; a 4th is a fatal "Too Many Timers Error"). The app uses at most
   2; count them before adding one.
@@ -377,7 +397,9 @@ indications and write with response):
   `GARMIN/APPS/LOGS/CIQ_LOG.YML`. The owner reads logs over USB; the
   on-watch log screen is slow.
 - An attempt's lines appear about half a second after it ends. `answer [46]
-  error 2` is the car's decoded reply to a command.
+  error 2` is the car's decoded reply to a command. The last line is the time
+  since the menu choice and `cached session`, `cached session refused` or `no
+  cached session`.
 - Lines: `w 20B 006e32 2310ms, 4 left` (a chunk written, first 3 bytes), `rx 20B 009c32` (a chunk
   received: size, first 3 bytes), `msg 156B [6,7,13,15]` (a complete message),
   `cut off 118B [6,7,15]` (a reply whose end was lost), `rx reset, lost 20B:

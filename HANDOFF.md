@@ -46,14 +46,18 @@ fenix7, venu3):
 - **BLE test result: notifications and write without response are the way**
   (details in AGENTS.md). Handshake and commands now use them; pairing is
   unchanged.
-- **Next log: the end of the session info reply never arrives**, and the
-  integrity tag was in that part (AGENTS.md, "The end of a long reply never
-  arrives"). Requests now use a 1-byte routing address, which moves the tag
-  forward, and a cut-off reply is accepted if at least 8 tag bytes match.
-  **Next: run *BLE test* (variants H-K) at the car**: does the car answer a
-  short address? It stores the length that works; then try *Lock*.
-- Speed-ups to try once Lock works: cache the session between uses
-  (protocol.md "Caching session state": skips the handshake).
+- **Next log: the end of the session info reply was lost**, with the integrity
+  tag in it. Requests now use a 1-byte routing address, and a cut-off reply is
+  accepted if at least 8 tag bytes match.
+- **It works on the real car (build 05775ba):** BLE test H verified, then
+  Unlock OK in 26.5 s. The first handshake reply was cut after 5 chunks both
+  times, the second one was complete: there is no fixed 6-chunk limit, as we
+  first thought.
+- The verified session is now kept between uses, so a command needs no
+  handshake (AGENTS.md, "Stored session"). **Next: at the car, send two
+  commands in a row, then one after some hours**, and read the last log line of
+  each (`total 9.9s, cached session`). Watch for "may have worked" after a
+  long pause: then the car's refusal was cut off.
 - New **Debug log** menu item: last ~80 steps (scan, rssi, connection state,
   tx/rx sizes and protobuf fields, faults, result), kept across restarts.
   No keys or VIN. Ask the owner for a photo of it after a failed try.
