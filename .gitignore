@@ -15,3 +15,6 @@ certs/
 
 # Settings files hold a VIN
 *.SET
+
+# Garmin device files, fonts and login token for local builds - NEVER commit these
+.garmin/
